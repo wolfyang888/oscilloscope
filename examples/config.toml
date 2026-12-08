@@ -1,0 +1,88 @@
+# DHO924S remote capture - example configuration
+
+[connection]
+mode = "auto"          # auto | usb | lan | socket
+resource = ""          # explicit PyVISA resource, overrides mode
+ip = ""                # scope IP for LAN mode
+timeout_ms = 10000
+
+[trigger]
+type = "EDGE"
+source = "CHANnel1"
+slope = "POSitive"
+level = 1.0
+sweep = "SINGle"
+poll_interval_ms = 50
+timeout_ms = 10000
+
+[capture]
+format = "PNG"
+output_dir = "captures"
+filename_pattern = "dho924s_{seq:06d}.png"
+
+[record_screen]
+interval_ms = 200
+duration_s = 10
+wait_trigger = false
+
+[record_waveform]
+frames = 100
+interval = 0.01
+enable = true
+
+[waveform]
+channel = "CHANnel1"
+mode = "NORMal"
+format = "WORD"
+
+[http]
+enable = true
+host = "127.0.0.1"
+port = 8765
+api_key = ""              # non-empty enables Bearer Token auth
+cors_origins = []         # only needed for Vite dev mode
+task_ttl_s = 3600
+output_root = "captures"
+
+[webui]
+enable = true
+route = "/"
+dev_port = 5173
+
+[serial]
+enable = false
+port = "COM3"
+baudrate = 115200
+bytesize = 8
+parity = "N"
+stopbits = 1
+log_dir = "logs/serial"
+buffer_lines = 2000
+
+[[serial.rules]]
+name = "error_keyword"
+match = "contains"
+pattern = "ERROR|FAULT"
+action = "capture"
+enabled = true
+cooldown_ms = 2000
+
+[[serial.rules]]
+name = "test_done"
+match = "regex"
+pattern = "TEST\\s+DONE\\s+(\\d+)"
+action = "trigger_capture"
+enabled = true
+cooldown_ms = 5000
+
+[[serial.rules]]
+name = "long_run"
+match = "contains"
+pattern = "START_RECORD"
+action = "record_screen"
+enabled = false
+cooldown_ms = 10000
+
+[serial.rules.params]
+record_duration_s = 10
+record_interval_ms = 200

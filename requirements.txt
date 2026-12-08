@@ -1,0 +1,20 @@
+# Core dependencies
+pyvisa>=1.12
+pyvisa-py>=0.7
+python-vxi11>=0.10
+Pillow>=10.0
+
+# HTTP Server + Web UI backend
+pydantic>=2.0
+fastapi>=0.100
+uvicorn>=0.22
+
+# Serial log monitoring
+pyserial>=3.5
+
+# Test (optional)
+pytest>=7.0
+httpx>=0.24
+
+# Video encoding (optional)
+# opencv-python-headless>=4.8

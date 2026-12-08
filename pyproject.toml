@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dho-capture"
+version = "0.1.0"
+description = "PC-side remote capture tool for RIGOL DHO924S oscilloscope"
+requires-python = ">=3.10"
+dependencies = [
+    "pyvisa>=1.12",
+    "pyvisa-py>=0.7",
+    "python-vxi11>=0.10",
+    "Pillow>=10.0",
+    "pydantic>=2.0",
+    "fastapi>=0.100",
+    "uvicorn>=0.22",
+    "pyserial>=3.5",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7.0", "httpx>=0.24"]
+video = ["opencv-python-headless>=4.8"]
+
+[project.scripts]
+dho-capture = "dho_capture.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.black]
+line-length = 100

@@ -1,0 +1,142 @@
+"""Configuration loading and validation from TOML files."""
+
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .errors import ConfigError
+from .models import SerialRule, TriggerConfig
+
+
+@dataclass
+class ConnectionConfig:
+    mode: str = "auto"
+    resource: str = ""
+    ip: str = ""
+    timeout_ms: int = 10000
+
+
+@dataclass
+class CaptureConfig:
+    format: str = "PNG"
+    output_dir: str = "captures"
+    filename_pattern: str = "dho924s_{seq:06d}.png"
+
+
+@dataclass
+class RecordScreenConfig:
+    interval_ms: int = 200
+    duration_s: int = 10
+    wait_trigger: bool = False
+
+
+@dataclass
+class RecordWaveformConfig:
+    frames: int = 100
+    interval: float = 0.01
+    enable: bool = True
+
+
+@dataclass
+class WaveformConfig:
+    channel: str = "CHANnel1"
+    mode: str = "NORMal"
+    format: str = "WORD"
+
+
+@dataclass
+class HttpConfig:
+    enable: bool = True
+    host: str = "127.0.0.1"
+    port: int = 8765
+    api_key: str = ""
+    cors_origins: list[str] = field(default_factory=list)
+    task_ttl_s: int = 3600
+    output_root: str = "captures"
+
+
+@dataclass
+class WebuiConfig:
+    enable: bool = True
+    route: str = "/"
+    dev_port: int = 5173
+
+
+@dataclass
+class SerialConfig:
+    enable: bool = False
+    port: str = "COM3"
+    baudrate: int = 115200
+    bytesize: int = 8
+    parity: str = "N"
+    stopbits: int = 1
+    log_dir: str = "logs/serial"
+    buffer_lines: int = 2000
+    rules: list[SerialRule] = field(default_factory=list)
+
+
+@dataclass
+class Config:
+    connection: ConnectionConfig = field(default_factory=ConnectionConfig)
+    trigger: TriggerConfig = field(default_factory=TriggerConfig)
+    capture: CaptureConfig = field(default_factory=CaptureConfig)
+    record_screen: RecordScreenConfig = field(default_factory=RecordScreenConfig)
+    record_waveform: RecordWaveformConfig = field(default_factory=RecordWaveformConfig)
+    waveform: WaveformConfig = field(default_factory=WaveformConfig)
+    http: HttpConfig = field(default_factory=HttpConfig)
+    webui: WebuiConfig = field(default_factory=WebuiConfig)
+    serial: SerialConfig = field(default_factory=SerialConfig)
+
+
+def _build(cls, data: dict[str, Any], section: str):
+    """Build a dataclass from a dict, ignoring unknown keys but type-checking known ones."""
+    try:
+        return cls(**data)
+    except TypeError as exc:
+        raise ConfigError(f"Invalid keys in [{section}]: {exc}") from exc
+
+
+def load_config(path: str | Path) -> Config:
+    """Load and validate a TOML configuration file."""
+    p = Path(path)
+    if not p.exists():
+        raise ConfigError(f"Config file not found: {p}")
+    try:
+        with p.open("rb") as fh:
+            raw = tomllib.load(fh)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"Failed to parse TOML: {exc}") from exc
+
+    def section(name: str) -> dict[str, Any]:
+        value = raw.get(name, {})
+        if not isinstance(value, dict):
+            raise ConfigError(f"[{name}] must be a table")
+        return value
+
+    # Serial rules: array-of-tables with optional nested params table.
+    serial_raw = section("serial")
+    serial_data = {k: v for k, v in serial_raw.items() if k != "rules"}
+    rules: list[SerialRule] = []
+    for entry in serial_raw.get("rules", []):
+        if not isinstance(entry, dict):
+            raise ConfigError("[serial.rules] entries must be tables")
+        for required in ("name", "match", "pattern", "action"):
+            if required not in entry:
+                raise ConfigError(f"[serial.rules] missing required field: {required}")
+        rules.append(SerialRule(**entry))
+    serial_data["rules"] = rules
+
+    return Config(
+        connection=_build(ConnectionConfig, section("connection"), "connection"),
+        trigger=_build(TriggerConfig, section("trigger"), "trigger"),
+        capture=_build(CaptureConfig, section("capture"), "capture"),
+        record_screen=_build(RecordScreenConfig, section("record_screen"), "record_screen"),
+        record_waveform=_build(RecordWaveformConfig, section("record_waveform"), "record_waveform"),
+        waveform=_build(WaveformConfig, section("waveform"), "waveform"),
+        http=_build(HttpConfig, section("http"), "http"),
+        webui=_build(WebuiConfig, section("webui"), "webui"),
+        serial=_build(SerialConfig, serial_data, "serial"),
+    )
