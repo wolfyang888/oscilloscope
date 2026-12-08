@@ -23,15 +23,21 @@ pip install -e ".[test]"
 ## Quick start
 
 ```bash
-# Probe the connection and read *IDN?
-dho-capture probe
+# Probe over LAN socket without PyVISA (no external dependencies)
+PYTHONPATH=src python -m dho_capture --ip 192.168.1.100 probe
+PYTHONPATH=src python -m dho_capture --ip 192.168.1.100 capture --format PNG
 
-# Probe with explicit config
-dho-capture probe --config examples/config.toml
+# Or with a config file
+PYTHONPATH=src python -m dho_capture --config examples/config.toml probe
 ```
 
-More commands (screenshot, trigger, record, waveform, serve) are being implemented
-following the plan in `doc/plan.md`.
+`--mode socket` (or `connection.mode = "socket"`) uses a pure-standard-library SCPI
+client over TCP. Default port is 5025; override with `--port` or `connection.port`.
+USB TMC and VXI-11 require PyVISA plus a backend (`pyvisa-py` or NI-VISA); when
+PyVISA is available it is selected automatically in `auto` mode.
+
+More commands (trigger, record, waveform, HTTP server, Web UI, serial rules) are
+being implemented following the plan in `doc/plan.md`.
 
 ## Config
 

@@ -16,6 +16,7 @@ class ConnectionConfig:
     mode: str = "auto"
     resource: str = ""
     ip: str = ""
+    port: int = 5025
     timeout_ms: int = 10000
 
 

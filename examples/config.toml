@@ -3,7 +3,8 @@
 [connection]
 mode = "auto"          # auto | usb | lan | socket
 resource = ""          # explicit PyVISA resource, overrides mode
-ip = ""                # scope IP for LAN mode
+ip = ""                # scope IP for LAN / socket mode
+port = 5025            # SCPI socket port (LAN socket only)
 timeout_ms = 10000
 
 [trigger]
