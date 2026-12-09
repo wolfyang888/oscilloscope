@@ -218,22 +218,34 @@ captures/rec_demo/
 └── session.json
 ```
 
-**录屏同时采集波形**（Web 控制台录屏卡片勾选 CH1~CH4，或 HTTP 传
-`waveform_channels`）：每帧在与截图同一持锁设备窗口内读取 `:WAVeform:DATA?`
-的 NORMal 采样，存到 `waveforms/` 子目录，`session.json` 每帧的 `waveforms`
-字段记录对应文件：
+**录制波形数据（默认）**：Web 控制台「录制（波形数据）」卡片默认只采集波形，
+不截图；波形通道至少保留一个（默认 CH1），HTTP 传 `waveform_channels` 可指定。
+每帧读取 `:WAVeform:DATA?` 的 NORMal 采样，存到 `waveforms/` 子目录，
+`session.json` 每帧的 `waveforms` 字段记录对应文件，`file` 为 `null`：
 
 ```text
 captures/rec_demo/
-├── frame_000001.png
 ├── waveforms/
 │   ├── wave_000001_ch1.csv
 │   └── wave_000001_ch2.csv
-└── session.json     # frames[0].waveforms = [{channel, file, points, xincrement}, ...]
+└── session.json     # capture_screen=false; frames[0].file=null; frames[0].waveforms=[...]
+```
+
+**截图可选**：勾选「同时录屏」或 HTTP 传 `capture_screen: true`，则每帧在与截图
+同一持锁设备窗口内读取波形，额外生成 `frame_000001.png` 等截图帧：
+
+```text
+captures/rec_demo/
+├── frame_000001.png  # capture_screen=true 时才有
+├── waveforms/
+│   ├── wave_000001_ch1.csv
+│   └── wave_000001_ch2.csv
+└── session.json
 ```
 
 波形读取失败不会影响该帧截图，错误记入 `session.json` 的 `errors` 与该帧的
-`waveform_errors`。回放时每帧会列出对应波形文件链接，可直接打开核对采样值。
+`waveform_errors`。回放时：含截图的会话显示截图帧，仅波形的会话直接在画布上
+绘制该帧波形曲线；每帧都列出对应波形文件链接，可直接打开核对采样值。
 
 返回的 JSON 摘要（真机实测，3 秒 / 500 ms 间隔）：
 
@@ -341,9 +353,9 @@ output_root = "captures"
 
 启动后：
 
-- 浏览器打开 `http://127.0.0.1:8765/` 就是网页控制台（实时预览、触发设置、录屏、文件列表）
+- 浏览器打开 `http://127.0.0.1:8765/` 就是网页控制台（实时预览、触发设置、录制波形、文件列表）
 - 设备连接失败时服务照常启动，采集接口返回 `503` + `{"code":"ScopeNotConnected"}`
-- 示波器是独占资源，所有采集操作串行执行；录屏在后台线程跑
+- 示波器是独占资源，所有采集操作串行执行；录制在后台线程跑
 
 ### 用 HTTP 设置触发
 
@@ -391,8 +403,8 @@ curl -X POST http://127.0.0.1:8765/api/v1/trigger \
 | GET | `/api/v1/waveform/snapshots` | 已保存的波形快照列表 |
 | GET | `/api/v1/waveform/snapshots/{name}` | 回读一份快照 |
 | POST | `/api/v1/waveform/sample` | 追加保存光标处采样点 |
-| POST | `/api/v1/record/screen/start` | 启动录屏（后台线程；`waveform_channels` 可每帧同时采波形） |
-| POST | `/api/v1/record/screen/stop` | 停止录屏 |
+| POST | `/api/v1/record/screen/start` | 启动录制（后台线程；默认只录波形，`capture_screen:true` 时额外截图；`waveform_channels` 指定通道，留空默认 CH1） |
+| POST | `/api/v1/record/screen/stop` | 停止录制 |
 | GET | `/api/v1/record/status` | 录屏进度 |
 | GET | `/api/v1/record/sessions` | 列出所有录屏会话（含每帧波形文件引用，供回放用） |
 | POST | `/api/v1/record/waveform/start` | 启动机内波形录制 |

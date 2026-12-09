@@ -51,6 +51,7 @@ class RecordResult:
     wait_trigger: bool
     stopped_early: bool = False
     errors: list[str] = field(default_factory=list)
+    capture_screen: bool = True
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +63,7 @@ class RecordResult:
             "requested_duration_s": self.requested_duration_s,
             "effective_fps": round(self.effective_fps, 2),
             "wait_trigger": self.wait_trigger,
+            "capture_screen": self.capture_screen,
             "stopped_early": self.stopped_early,
             "errors": self.errors,
         }
@@ -86,16 +88,20 @@ def record_screen(
     waveform_channels: list[str] | None = None,
     waveform_points: int = 1000,
     waveform_format: str = "csv",
+    capture_screen: bool = True,
 ) -> RecordResult:
-    """Capture a screenshot every ``interval_ms`` for ``duration_s`` seconds.
+    """Record waveform samples (and optionally screenshots) on a timer.
 
     With ``wait_trigger`` the scope is re-armed before every frame and the loop
     blocks until the trigger fires, giving one frame per trigger event.
 
-    When ``waveform_channels`` is non-empty, the raw samples of each channel
-    are read in the same locked device window as the screenshot and written to
-    ``waveforms/`` under the session directory. Each frame entry records the
-    corresponding waveform files in its ``waveforms`` field.
+    Waveform recording is the primary function: when ``waveform_channels`` is
+    non-empty, the raw samples of each channel are read in the same locked
+    device window and written to ``waveforms/`` under the session directory.
+    Each frame entry records the corresponding waveform files in its
+    ``waveforms`` field. Screen capture is optional via ``capture_screen``;
+    when False no PNG is produced and each frame entry carries only the
+    waveform data (``file`` is null).
     """
     out = Path(session_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -111,7 +117,7 @@ def record_screen(
     frames: list[dict[str, Any]] = []
     errors: list[str] = []
     stopped_early = False
-    seq = _next_seq(out, fmt)
+    seq = _next_seq(out, fmt, capture_screen=capture_screen)
 
     while True:
         if stop_event is not None and stop_event.is_set():
@@ -137,7 +143,7 @@ def record_screen(
                 else:
                     status = trigger.status() if trigger is not None else ""
 
-                payload = capture_image(transport, fmt)
+                payload = capture_image(transport, fmt) if capture_screen else b""
                 # Read waveform samples in the same exclusive device window as
                 # the screenshot. A failure here must not discard the screenshot.
                 wave_files: list[dict[str, Any]] = []
@@ -163,8 +169,9 @@ def record_screen(
                         )
                     except Exception as exc:  # noqa: BLE001
                         wave_errors.append(f"{channel}: {type(exc).__name__}: {exc}")
-            name = _frame_name(seq, fmt)
-            (out / name).write_bytes(payload)
+            name = _frame_name(seq, fmt) if capture_screen else None
+            if name is not None:
+                (out / name).write_bytes(payload)
             entry = {
                 "seq": seq,
                 "file": name,
@@ -207,6 +214,7 @@ def record_screen(
         wait_trigger=wait_trigger,
         stopped_early=stopped_early,
         errors=errors,
+        capture_screen=capture_screen,
     )
     summary = {
         **result.as_dict(),
@@ -219,10 +227,19 @@ def record_screen(
     return result
 
 
-def _next_seq(out: Path, fmt: str) -> int:
-    existing = {p.name for p in out.glob(f"frame_*.{fmt.lower()}")}
+def _next_seq(out: Path, fmt: str, *, capture_screen: bool = True) -> int:
+    if capture_screen:
+        existing = {p.name for p in out.glob(f"frame_*.{fmt.lower()}")}
+        seq = 1
+        while _frame_name(seq, fmt) in existing:
+            seq += 1
+        return seq
+    # Waveform-only sessions have no frame images; derive the next sequence
+    # from existing wave files so a resumed session does not overwrite them.
+    wave_dir = out / "waveforms"
+    existing = {p.name for p in wave_dir.glob("wave_*.csv")} if wave_dir.exists() else set()
     seq = 1
-    while _frame_name(seq, fmt) in existing:
+    while any(name.startswith(f"wave_{seq:06d}_") for name in existing):
         seq += 1
     return seq
 

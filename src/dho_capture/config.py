@@ -35,7 +35,9 @@ class RecordScreenConfig:
     interval_ms: int = 200
     duration_s: int = 10
     wait_trigger: bool = False
-    # Also capture waveform samples alongside every screen frame.
+    # Channels whose waveform samples are recorded every frame. The HTTP
+    # console defaults to waveform-only recording and falls back to CH1 when
+    # this list is empty; the CLI record-screen keeps its screenshot behavior.
     waveform_channels: list[str] = field(default_factory=list)
     waveform_points: int = 1000
 

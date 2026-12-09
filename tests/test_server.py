@@ -124,6 +124,43 @@ def test_screen_recording_with_waveforms_via_service(tmp_path):
         assert w["points"] == 128
 
 
+def test_screen_recording_defaults_to_waveform_only(tmp_path):
+    service = _service(tmp_path)
+    started = service.start_screen_recording(
+        {"interval_ms": 10, "duration_s": 0.05, "session": "s_default"}
+    )
+    assert started["capture_screen"] is False
+    assert started["waveform_channels"] == ["CHANnel1"], "默认必须录波形 CH1"
+    service.job.thread.join(timeout=10)
+
+    s = next(x for x in service.list_record_sessions()["sessions"] if x["name"] == "s_default")
+    assert s["capture_screen"] is False
+    first = s["frames"][0]
+    assert first["file"] is None
+    assert len(first["waveforms"]) == 1
+    assert not list((tmp_path / "s_default").glob("frame_*.png"))
+
+
+def test_screen_recording_opt_in_screenshot(tmp_path):
+    service = _service(tmp_path)
+    started = service.start_screen_recording(
+        {
+            "interval_ms": 10,
+            "duration_s": 0.05,
+            "session": "s_shot",
+            "capture_screen": True,
+            "waveform_channels": [],
+        }
+    )
+    assert started["capture_screen"] is True
+    assert started["waveform_channels"] == ["CHANnel1"]
+    service.job.thread.join(timeout=10)
+    s = next(x for x in service.list_record_sessions()["sessions"] if x["name"] == "s_shot")
+    assert s["capture_screen"] is True
+    assert s["frames"][0]["file"].endswith(".png")
+    assert list((tmp_path / "s_shot").glob("frame_*.png"))
+
+
 def test_waveform_preview_reads_samples(tmp_path):
     scope = FakeScope()
     service = _service(tmp_path, scope)

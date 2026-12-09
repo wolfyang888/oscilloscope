@@ -372,9 +372,14 @@ class ScopeService:
                 wave_channels = []
         else:
             wave_channels = list(self.config.record_screen.waveform_channels)
+        # Waveform is the primary recording target: always keep at least CH1.
+        if not wave_channels:
+            wave_channels = ["CHANnel1"]
         wave_points = int(
             payload.get("waveform_points") or self.config.record_screen.waveform_points
         )
+        # Screen capture is opt-in; default off so "start recording" means data.
+        capture_screen = bool(payload.get("capture_screen", False))
         out_dir = Path(self.config.http.output_root) / Path(session).name
 
         job = RecordingJob(
@@ -399,6 +404,7 @@ class ScopeService:
                     waveform_channels=wave_channels,
                     waveform_points=wave_points,
                     waveform_format=self.config.storage.format,
+                    capture_screen=capture_screen,
                 )
                 job.result = result
             except Exception as exc:  # noqa: BLE001
@@ -417,6 +423,7 @@ class ScopeService:
             "duration_s": duration_s,
             "waveform_channels": wave_channels,
             "waveform_points": wave_points,
+            "capture_screen": capture_screen,
         }
 
     def recording_status(self) -> dict[str, Any]:
@@ -465,6 +472,7 @@ class ScopeService:
                         "stopped_early": data.get("stopped_early", False),
                         "errors": data.get("errors", []),
                         "format": data.get("format", "PNG"),
+                        "capture_screen": data.get("capture_screen", True),
                         "frames": frames,
                     }
                 )
@@ -752,6 +760,7 @@ CONSOLE_HTML = """<!doctype html>
  .overlay{position:fixed;inset:0;background:rgba(0,0,0,.82);display:none;z-index:50;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:18px}
  .overlay.on{display:flex}
  .overlay img{width:auto;max-width:min(94vw,1100px);max-height:70vh;object-fit:contain;border-radius:6px}
+ .overlay canvas{width:min(94vw,1100px);height:60vh;background:#0d1117;border:1px solid #30363d;border-radius:6px}
  .bar{display:flex;gap:8px;align-items:center;width:min(94vw,1100px);color:#c9d1d9;font-size:12px;flex-wrap:wrap}
  .bar button{width:auto;margin:0;padding:6px 10px}
  .bar input[type=range]{flex:1;min-width:180px;padding:0}
@@ -828,18 +837,19 @@ CONSOLE_HTML = """<!doctype html>
    <div class="row"><button class="primary" onclick="syncStart()">启动联动</button><button class="warn" onclick="syncStop()">停止并生成报告</button></div>
    <div class="row"><button onclick="syncReport()">打开证据报告</button><button onclick="syncVerify()">链校验</button></div>
    <pre id="syncOut">未启动。配置规则后点「启动联动」。</pre></div>
-  <div class="card"><h2>录屏</h2>
+  <div class="card"><h2>录制（波形数据）</h2>
    <div class="row"><div><label>间隔 (ms)</label><input id="interval" type="number" value="500"></div>
    <div><label>时长 (s)</label><input id="duration" type="number" value="10"></div></div>
-   <label>同时采集波形（每帧，留空则只录屏）</label>
+   <label>波形通道（必录，至少保留一个；默认 CH1）</label>
    <div class="chbox">
-    <label><input type="checkbox" id="rw1"> CH1</label>
+    <label><input type="checkbox" id="rw1" checked> CH1</label>
     <label><input type="checkbox" id="rw2"> CH2</label>
     <label><input type="checkbox" id="rw3"> CH3</label>
     <label><input type="checkbox" id="rw4"> CH4</label>
    </div>
-   <button class="primary" onclick="startRec()">开始录屏</button>
-   <button onclick="stopRec()">停止录屏</button>
+   <div class="chbox"><label><input type="checkbox" id="recShot"> 同时录屏（每帧截图，默认关闭）</label></div>
+   <button class="primary" onclick="startRec()">开始录制</button>
+   <button onclick="stopRec()">停止录制</button>
    <label>回放会话</label><select id="replaySession"><option value="">— 加载中 —</option></select>
    <div class="row"><button onclick="openReplay()">▶ 回放</button><button onclick="refreshReplaySessions()">刷新列表</button></div>
    <pre id="recOut"></pre></div>
@@ -849,6 +859,7 @@ CONSOLE_HTML = """<!doctype html>
 <div id="replayOverlay" class="overlay">
  <div class="bar" style="justify-content:space-between"><b id="replayTitle">回放</b><button onclick="closeReplay()" style="background:#9e3b2e">关闭 ✕</button></div>
  <img id="replayImg" alt="回放帧">
+ <canvas id="replayCanvas" style="display:none"></canvas>
  <div class="bar">
   <button onclick="replayStep(-1)">◀ 上一帧</button>
   <button id="replayPlay" class="primary" onclick="replayToggle()">▶ 播放</button>
@@ -1091,8 +1102,10 @@ async function waitTrigger(){
  out('trigOut','等待中...');
  out('trigOut',await post('/api/v1/trigger/wait',{source:document.getElementById('source').value,slope:document.getElementById('slope').value,level:parseFloat(document.getElementById('level').value),sweep:'SINGle',timeout_ms:10000}));refresh();}
 async function startRec(){
- const chans=['CHANnel1','CHANnel2','CHANnel3','CHANnel4'].filter((c,i)=>document.getElementById('rw'+(i+1)).checked);
- out('recOut',await post('/api/v1/record/screen/start',{interval_ms:parseInt(document.getElementById('interval').value),duration_s:parseFloat(document.getElementById('duration').value),waveform_channels:chans}));}
+ let chans=['CHANnel1','CHANnel2','CHANnel3','CHANnel4'].filter((c,i)=>document.getElementById('rw'+(i+1)).checked);
+ if(!chans.length){chans=['CHANnel1'];document.getElementById('rw1').checked=true;}
+ const shot=document.getElementById('recShot').checked;
+ out('recOut',await post('/api/v1/record/screen/start',{interval_ms:parseInt(document.getElementById('interval').value),duration_s:parseFloat(document.getElementById('duration').value),waveform_channels:chans,capture_screen:shot}));}
 async function stopRec(){out('recOut',await post('/api/v1/record/screen/stop'));refreshReplaySessions();}
 // ----- 录屏回放 -----
 let RPLAY={sessions:[],cur:null,frames:[],idx:0,timer:null};
@@ -1108,7 +1121,7 @@ async function refreshReplaySessions(){
 }
 function openReplay(){
  const sel=document.getElementById('replaySession');
- if(sel.value===''||!RPLAY.sessions.length){out('recOut','没有可回放的录制会话，请先录屏');return;}
+ if(sel.value===''||!RPLAY.sessions.length){out('recOut','没有可回放的录制会话，请先录制');return;}
  const s=RPLAY.sessions[parseInt(sel.value)];
  RPLAY.cur=s;RPLAY.frames=s.frames||[];RPLAY.idx=0;
  document.getElementById('replayOverlay').classList.add('on');
@@ -1119,19 +1132,69 @@ function openReplay(){
  document.getElementById('replayMeta').textContent=meta;
  showReplayFrame();
 }
+// Parse a recorded waveform CSV (meta comments + index,time_s,voltage_v).
+function parseWaveCsv(text){
+ const meta={},rows=[];
+ for(const line of text.split(/\\r?\\n/)){
+  if(line.startsWith('# ')){const i=line.indexOf('=');if(i>2)meta[line.slice(2,i)]=line.slice(i+1);continue;}
+  const p=line.split(',');if(p.length>=3&&p[0]!=='index')rows.push([parseFloat(p[1]),parseFloat(p[2])]);
+ }
+ return {channel:meta.channel||'',xinc:parseFloat(meta['preamble_xincrement'])||0,times:rows.map(r=>r[0]),voltages:rows.map(r=>r[1])};
+}
+async function drawReplayWave(waveRefs,seq){
+ const series=[];
+ for(const w of waveRefs){
+  try{
+   const txt=await fetch('/api/v1/files/'+encodeURIComponent(RPLAY.cur.name+'/'+w.file)).then(r=>r.text());
+   const d=parseWaveCsv(txt);if(d.times.length)series.push({channel:w.channel||d.channel,...d});
+  }catch(e){}
+ }
+ if(seq!==replayWaveSeq)return; // a newer frame was selected while fetching
+ const cv=document.getElementById('replayCanvas'),cx=cv.getContext('2d');
+ cv.width=cv.clientWidth||1000;cv.height=cv.clientHeight||480;
+ cx.fillStyle='#0d1117';cx.fillRect(0,0,cv.width,cv.height);
+ if(!series.length){cx.fillStyle='#8b949e';cx.font='14px sans-serif';cx.fillText('无波形数据',20,30);return;}
+ let lo=Infinity,hi=-Infinity,n=0;
+ for(const s of series){n=Math.max(n,s.voltages.length);for(const v of s.voltages){if(v<lo)lo=v;if(v>hi)hi=v;}}
+ if(hi-lo<1e-9){hi+=1e-3;lo-=1e-3;}
+ const pad=(hi-lo)*0.08;lo-=pad;hi+=pad;
+ const y=v=>cv.height-(v-lo)/(hi-lo)*cv.height;
+ cx.strokeStyle='#21262d';cx.lineWidth=1;
+ for(let g=1;g<8;g++){const gy=Math.round(cv.height*g/8)+0.5;cx.beginPath();cx.moveTo(0,gy);cx.lineTo(cv.width,gy);cx.stroke();}
+ series.forEach((s,si)=>{
+  const vv=s.voltages;cx.strokeStyle=colorOf(s.channel,si);cx.lineWidth=1.1;cx.beginPath();
+  const step=Math.max(1,Math.floor(vv.length/cv.width));
+  for(let x=0;x<cv.width;x++){
+   const i0=Math.floor(x/cv.width*vv.length),i1=Math.min(vv.length,Math.floor((x+1)/cv.width*vv.length));
+   let mn=Infinity,mx=-Infinity;
+   for(let i=i0;i<i1;i+=step){if(vv[i]<mn)mn=vv[i];if(vv[i]>mx)mx=vv[i];}
+   if(mn===Infinity)continue;
+   cx.moveTo(x+0.5,y(mn));cx.lineTo(x+0.5,y(mx));
+  }
+  cx.stroke();cx.fillStyle=colorOf(s.channel,si);cx.font='12px sans-serif';
+  cx.fillText(s.channel.replace('CHANnel','CH'),12,18+si*16);
+ });
+ cx.fillStyle='#8b949e';cx.font='11px ui-monospace,monospace';
+ cx.fillText(hi.toFixed(3)+' V',12,cv.height-8);
+}
+let replayWaveSeq=0;
 function showReplayFrame(){
  const f=RPLAY.frames[RPLAY.idx];if(!f)return;
- document.getElementById('replayImg').src='/api/v1/files/'+encodeURIComponent(RPLAY.cur.name+'/'+f.file)+'?t='+Date.now();
+ const img=document.getElementById('replayImg'),cv=document.getElementById('replayCanvas');
+ const hasShot=!!f.file;
+ img.style.display=hasShot?'':'none';cv.style.display=hasShot?'none':'';
+ if(hasShot)img.src='/api/v1/files/'+encodeURIComponent(RPLAY.cur.name+'/'+f.file)+'?t='+Date.now();
  document.getElementById('replaySeek').value=RPLAY.idx;
  document.getElementById('replayPos').textContent=(RPLAY.idx+1)+' / '+RPLAY.frames.length;
  document.getElementById('replayTitle').textContent='回放 · '+RPLAY.cur.name+' — 帧 '+f.seq+' · 相对 '+f.elapsed_ms+'ms · 触发 '+f.trigger_status;
- // Show this frame's waveform files as clickable links (open CSV in new tab).
  const waves=f.waveforms||[];
  const meta=document.getElementById('replayMeta');
- meta.innerHTML='<span style="color:#8b949e">帧 '+f.seq+' · '+f.saved_at+'</span>'+
+ meta.innerHTML='<span style="color:#8b949e">帧 '+f.seq+' · '+f.saved_at+(hasShot?' · 含截图':' · 仅波形')+'</span>'+
   (waves.length?waves.map(w=>'<a style="color:#58a6ff;text-decoration:none" target="_blank" href="/api/v1/files/'+
    encodeURIComponent(RPLAY.cur.name+'/'+w.file)+'">'+w.channel.replace('CHANnel','CH')+' ('+w.points+'点)</a>').join('   ')
    :'<span style="color:#8b949e">本帧无波形数据（录制时未勾选通道）</span>');
+ if(hasShot){replayWaveSeq++;}
+ else if(waves.length){const seq=++replayWaveSeq;drawReplayWave(waves,seq);}
 }
 function replayStep(d){
  if(!RPLAY.frames.length)return;

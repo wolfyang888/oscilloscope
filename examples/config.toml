@@ -30,7 +30,8 @@ filename_pattern = "dho924s_{seq:06d}.png"
 interval_ms = 200
 duration_s = 10
 wait_trigger = false
-# 每帧同时读取波形采样；留空 = 只录屏幕。前端勾选框可覆盖此项。
+# 每帧读取的波形通道。Web 控制台默认只录波形（截图可选），留空时默认 CH1；
+# CLI record-screen 仍只录屏幕。前端勾选框可覆盖此项。
 waveform_channels = []
 waveform_points = 1000
 

@@ -66,6 +66,50 @@ def test_record_screen_captures_waveforms_alongside_frames(tmp_path):
     assert csvs[0].startswith("wave_000001_")
 
 
+def test_record_screen_waveform_only_without_screenshot(tmp_path):
+    """capture_screen=False: only waveform CSVs are written, no PNG frames."""
+    scope = FakeScope()
+    session = tmp_path / "s_wave_only"
+    result = record_screen(
+        scope,
+        session,
+        interval_ms=10,
+        duration_s=5.0,
+        max_frames=3,
+        waveform_channels=["CHANnel1", "CHANnel2"],
+        waveform_points=32,
+        capture_screen=False,
+    )
+    assert result.frame_count == 3
+    assert result.capture_screen is False
+    assert not list(session.glob("frame_*.png")), "不应产生截图帧"
+    data = json.loads((session / "session.json").read_text(encoding="utf-8"))
+    assert data["capture_screen"] is False
+    assert len(data["frames"]) == 3
+    for frame in data["frames"]:
+        assert frame["file"] is None
+        assert len(frame["waveforms"]) == 2
+        for w in frame["waveforms"]:
+            assert (session / w["file"]).exists()
+    csvs = sorted(p.name for p in (session / "waveforms").glob("*.csv"))
+    assert len(csvs) == 6
+    assert csvs[0].startswith("wave_000001_")
+
+
+def test_record_screen_waveform_only_continues_seq(tmp_path):
+    """无截图会话续录时，波形文件序号不能从 1 重新开始覆盖旧文件。"""
+    scope = FakeScope()
+    session = tmp_path / "s_wave_seq"
+    kwargs = dict(interval_ms=10, duration_s=5.0, waveform_channels=["CHANnel1"],
+                  waveform_points=16, capture_screen=False)
+    record_screen(scope, session, max_frames=2, **kwargs)
+    record_screen(scope, session, max_frames=2, **kwargs)
+    csvs = sorted(p.name for p in (session / "waveforms").glob("*.csv"))
+    assert len(csvs) == 4
+    assert csvs[0] == "wave_000001_ch1.csv"
+    assert csvs[-1] == "wave_000004_ch1.csv"
+
+
 def test_record_screen_waveform_failure_keeps_screenshot(tmp_path):
     class WaveFailScope(FakeScope):
         def query_binary(self, cmd: str) -> bytes:
