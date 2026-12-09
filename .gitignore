@@ -17,6 +17,9 @@ captures/
 logs/
 *.log
 
+# Local diagnostic binaries (too large for repo; download Zadig separately)
+tools/*.exe
+
 # Node / Web UI
 node_modules/
 webui/dist/

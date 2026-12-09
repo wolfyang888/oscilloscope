@@ -17,6 +17,9 @@ class ConnectionConfig:
     resource: str = ""
     ip: str = ""
     port: int = 5025
+    vid: int = 0x1AB1
+    pid: int = 0x044C
+    serial: str = ""
     timeout_ms: int = 10000
 
 

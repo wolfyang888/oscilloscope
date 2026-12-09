@@ -53,6 +53,34 @@ def parse_binary_block(raw: bytes) -> bytes:
     return payload
 
 
+def find_binary_block(raw: bytes) -> tuple[bytes, int] | None:
+    """Locate a complete binary block in a byte stream.
+
+    Returns ``(block, consumed_bytes)`` or ``None`` when more data is needed.
+    This is useful for transports (USB TMC, TCP socket) that may deliver the
+    header and payload in several USB/USB transfers.
+    """
+    if not raw or raw[0:1] != b"#":
+        return None
+    if len(raw) < 2:
+        return None
+    width_byte = raw[1:2]
+    if width_byte == b"0":
+        raise ScreenshotParseError("Indefinite-length blocks are not supported")
+    if not width_byte.isdigit():
+        raise ScreenshotParseError(f"Invalid length-digit: {width_byte!r}")
+    header_len = 2 + int(width_byte)
+    if len(raw) < header_len:
+        return None
+    length_field = raw[2:header_len]
+    if not length_field.isdigit():
+        raise ScreenshotParseError(f"Invalid length field: {length_field!r}")
+    total = header_len + int(length_field)
+    if len(raw) < total:
+        return None
+    return raw[:total], total
+
+
 def build_binary_block(payload: bytes) -> bytes:
     """Build an IEEE 488.2 definite-length block (useful for mock servers)."""
     length = str(len(payload)).encode("ascii")

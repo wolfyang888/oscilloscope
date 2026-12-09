@@ -10,7 +10,8 @@ requires-python = ">=3.10"
 dependencies = [
     "pyvisa>=1.12",
     "pyvisa-py>=0.7",
-    "python-vxi11>=0.10",
+    "pyusb>=1.2",
+    "python-vxi11>=0.9",
     "Pillow>=10.0",
     "pydantic>=2.0",
     "fastapi>=0.100",
@@ -21,6 +22,9 @@ dependencies = [
 [project.optional-dependencies]
 test = ["pytest>=7.0", "httpx>=0.24"]
 video = ["opencv-python-headless>=4.8"]
+# USB via PyVISA needs a libusb backend. libusb-package ships the DLL on Windows;
+# on Linux install libusb-1.0-0, on macOS `brew install libusb`.
+usb = ["libusb-package>=1.0.26; sys_platform == 'win32'"]
 
 [project.scripts]
 dho-capture = "dho_capture.cli:main"

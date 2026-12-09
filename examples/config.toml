@@ -2,9 +2,14 @@
 
 [connection]
 mode = "auto"          # auto | usb | lan | socket
-resource = ""          # explicit PyVISA resource, overrides mode
+resource = ""          # explicit VISA resource (USB::... or TCPIP::...), overrides mode
 ip = ""                # scope IP for LAN / socket mode
 port = 5025            # SCPI socket port (LAN socket only)
+vid = 0x1AB1           # USB vendor ID (RIGOL); ignored when resource is USB::...
+pid = 0x044C           # USB product ID (DHO900); 0 = any device
+serial = ""            # USB serial number; empty = first matching device
+# USB transport: PyVISA (Windows/Linux/macOS) is preferred; the native WinUSB
+# channel is a Windows-only fallback. Both use the same vid/pid/serial above.
 timeout_ms = 10000
 
 [trigger]

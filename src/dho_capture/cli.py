@@ -11,10 +11,18 @@ from typing import Any
 
 from .config import Config, load_config
 from .errors import DhoCaptureError, ScopeNotConnectedError
+from .platforms import os_name, summary as platform_summary, usb_driver_hint
 from .screenshot import capture_image, save_capture
 from .scope import ensure_supported, identify
 from .socket_transport import SocketTransport, parse_resource_ip
 from .transport import ScopeTransport
+from .usb_transport import (
+    DEFAULT_PID,
+    DEFAULT_VID,
+    UsbTmcTransport,
+    parse_usb_resource,
+    to_visa_usb_resource,
+)
 
 
 def _default_config_path() -> Path:
@@ -24,13 +32,21 @@ def _default_config_path() -> Path:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="dho-capture", description="DHO924S remote capture tool")
     parser.add_argument("--config", default=str(_default_config_path()), help="TOML config path")
+    parser.add_argument("--mode", default="", choices=["auto", "usb", "lan", "socket"],
+                        help="Override connection mode")
     parser.add_argument("--resource", default="", help="Override VISA resource")
     parser.add_argument("--ip", default="", help="Override scope IP")
     parser.add_argument("--port", type=int, default=0, help="Override SCPI socket port (default 5025)")
+    parser.add_argument("--vid", type=lambda s: int(s, 0), default=0,
+                        help="USB vendor ID, e.g. 0x1AB1")
+    parser.add_argument("--pid", type=lambda s: int(s, 0), default=0,
+                        help="USB product ID, e.g. 0x044C")
+    parser.add_argument("--serial", default="", help="USB device serial number")
     parser.add_argument("--timeout-ms", type=int, default=0, help="Override timeout")
     parser.add_argument("--verbose", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    sub.add_parser("list-usb", help="List USB TMC devices without connecting")
     sub.add_parser("probe", help="Enumerate resources and read *IDN?")
 
     cap = sub.add_parser("capture", help="Capture a screenshot (:DISPlay:DATA?)")
@@ -49,50 +65,150 @@ def _pyvisa_available() -> bool:
         return False
 
 
-def make_transport(config: Config) -> tuple[Any, str]:
-    """Create a transport based on connection mode and installed backends.
+def _native_usb_transport(config: Config, resource: str) -> tuple[UsbTmcTransport, str]:
+    conn = config.connection
+    vid, pid, serial = conn.vid or DEFAULT_VID, conn.pid or DEFAULT_PID, conn.serial
+    if resource.upper().startswith("USB::"):
+        vid, pid, serial = parse_usb_resource(resource)
+    transport = UsbTmcTransport(
+        vid=vid, pid=pid, serial=serial, timeout_ms=conn.timeout_ms
+    )
+    return transport, transport.resource_name
 
-    Returns:
-        (transport, resource_description)
+
+def _pyvisa_usb_transport(config: Config, resource: str) -> tuple[ScopeTransport, str]:
+    """Resolve a USB VISA resource (standard ``USB0::...::INSTR`` name)."""
+    conn = config.connection
+    if resource:
+        res = to_visa_usb_resource(resource)
+    else:
+        res = ScopeTransport.detect_resource(mode="usb")
+    return ScopeTransport(timeout_ms=conn.timeout_ms), res
+
+
+def _usb_transport(config: Config, resource: str) -> tuple[Any, str]:
+    """Pick a USB transport: PyVISA first (Windows/Linux/macOS), native WinUSB fallback.
+
+    PyVISA (``pyvisa-py`` + ``PyUSB`` + ``libusb``) works on all platforms and is
+    preferred. The dependency-free WinUSB channel is Windows-only and is used
+    only when PyVISA cannot provide a USB resource.
+    """
+    conn = config.connection
+    pyvisa_error = ""
+    if _pyvisa_available():
+        try:
+            return _pyvisa_usb_transport(config, resource)
+        except ScopeNotConnectedError as exc:
+            pyvisa_error = str(exc)
+
+    native_error = ""
+    if os_name() == "windows":
+        try:
+            return _native_usb_transport(config, resource)
+        except ScopeNotConnectedError as exc:
+            native_error = str(exc)
+
+    details = "; ".join(e for e in (pyvisa_error, native_error) if e)
+    raise ScopeNotConnectedError(
+        "No USB TMC device found"
+        + (f" ({details})" if details else "")
+        + ". "
+        + usb_driver_hint()
+    )
+
+
+def _lan_transport(config: Config, resource: str) -> tuple[SocketTransport, str]:
+    conn = config.connection
+    ip = conn.ip
+    port = conn.port or 5025
+    if not ip and resource:
+        ip, port = parse_resource_ip(resource)
+    if not ip:
+        raise ScopeNotConnectedError("LAN/socket mode requires --ip or connection.ip")
+    return SocketTransport(ip, port=port, timeout_ms=conn.timeout_ms), f"{ip}:{port}"
+
+
+def make_transport(config: Config) -> tuple[Any, str]:
+    """Create a transport based on connection mode, platform and installed backends.
+
+    USB priority: PyVISA (all platforms) > native WinUSB TMC (Windows only).
+    ``auto`` tries USB first, then falls back to LAN socket when an IP is set.
     """
     conn = config.connection
     mode = conn.mode.lower()
     resource = conn.resource
     ip = conn.ip
-    port = conn.port or 5025
 
-    # Socket mode: always use the dependency-free transport.
+    if mode == "usb" or resource.upper().startswith("USB::"):
+        return _usb_transport(config, resource)
     if mode == "socket" or resource.upper().endswith("::SOCKET"):
-        if not ip and resource:
-            ip, port = parse_resource_ip(resource)
-        if not ip:
-            raise ScopeNotConnectedError("socket mode requires --ip or connection.ip")
-        return SocketTransport(ip, port=port, timeout_ms=conn.timeout_ms), f"{ip}:{port}"
+        return _lan_transport(config, resource)
+    if mode == "lan":
+        return _lan_transport(config, resource)
 
-    # Explicit USB requires PyVISA.
-    if mode == "usb":
-        if not _pyvisa_available():
-            raise ScopeNotConnectedError(
-                "USB mode requires pyvisa. Use --ip with socket mode instead."
-            )
-        res = ScopeTransport.detect_resource(mode="usb", resource=resource)
-        return ScopeTransport(timeout_ms=conn.timeout_ms), res
+    # auto: USB (PyVISA, then native WinUSB) then LAN socket.
+    try:
+        return _usb_transport(config, "")
+    except ScopeNotConnectedError:
+        pass
 
-    # LAN mode: prefer stdlib socket when PyVISA is unavailable.
-    if mode == "lan" or (ip and not _pyvisa_available()):
-        if not ip:
-            raise ScopeNotConnectedError("lan mode requires --ip or connection.ip")
-        return SocketTransport(ip, port=port, timeout_ms=conn.timeout_ms), f"{ip}:{port}"
-
-    # auto: PyVISA if present, else socket with configured IP.
-    if _pyvisa_available():
-        res = ScopeTransport.detect_resource(mode="auto", ip=ip, resource=resource)
-        return ScopeTransport(timeout_ms=conn.timeout_ms), res
     if ip:
-        return SocketTransport(ip, port=port, timeout_ms=conn.timeout_ms), f"{ip}:{port}"
+        return _lan_transport(config, resource)
     raise ScopeNotConnectedError(
-        "No PyVISA backend and no IP configured. Set --ip to use LAN socket mode."
+        "No USB TMC device, PyVISA backend or IP configured. "
+        "Connect USB, or set --ip to use LAN socket mode. " + usb_driver_hint()
     )
+
+
+def _list_usb(config: Config) -> dict:
+    """List USB TMC devices: native WinUSB (Windows) plus PyVISA (all platforms)."""
+    conn = config.connection
+    native: list[str] = []
+    if os_name() == "windows":
+        try:
+            native = UsbTmcTransport.list_resources(
+                conn.vid, conn.pid, conn.serial, conn.timeout_ms
+            )
+        except ScopeNotConnectedError:
+            native = []
+
+    visa: list[str] = []
+    if _pyvisa_available():
+        try:
+            visa = [r for r in ScopeTransport.list_resources()
+                    if r.upper().startswith("USB")]
+        except Exception:  # noqa: BLE001 - enumeration must never crash the CLI
+            visa = []
+
+    resources: list[str] = list(native)
+    for res in visa:
+        if res not in resources:
+            resources.append(res)
+        # Native names use USB::VID::PID::SERIAL, VISA uses USB0::0xVID::...
+        # Keep both but de-duplicate on serial when possible.
+    merged = _dedupe_by_serial(resources)
+    return {
+        "ok": True,
+        "platform": os_name(),
+        "native_usb": os_name() == "windows",
+        "resources": merged,
+        "count": len(merged),
+    }
+
+
+def _dedupe_by_serial(resources: list[str]) -> list[str]:
+    """Collapse duplicate entries that refer to the same physical device."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for res in resources:
+        parts = res.split("::")
+        serial = parts[3] if len(parts) > 3 else ""
+        key = serial or res
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(res)
+    return out
 
 
 def _write_manifest(out_dir: Path, entry: dict[str, Any]) -> None:
@@ -111,18 +227,31 @@ def _write_manifest(out_dir: Path, entry: dict[str, Any]) -> None:
 
 def run(args: argparse.Namespace) -> dict:
     config: Config = load_config(args.config)
+    if args.mode:
+        config.connection.mode = args.mode
     if args.resource:
         config.connection.resource = args.resource
     if args.ip:
         config.connection.ip = args.ip
     if args.port:
         config.connection.port = args.port
+    if args.vid:
+        config.connection.vid = args.vid
+    if args.pid:
+        config.connection.pid = args.pid
+    if args.serial:
+        config.connection.serial = args.serial
     if args.timeout_ms:
         config.connection.timeout_ms = args.timeout_ms
 
+    if args.command == "list-usb":
+        return _list_usb(config)
+
     transport, resource_desc = make_transport(config)
     try:
-        transport.connect(config.connection.resource)
+        # connect() must receive the resolved resource (e.g. TCPIP::<ip>::INSTR),
+        # not the raw config field, which is empty when --ip/--mode are used.
+        transport.connect(resource_desc)
 
         if args.command == "probe":
             info = identify(transport)
