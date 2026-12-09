@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -80,6 +81,7 @@ def record_screen(
     stop_event: threading.Event | None = None,
     on_frame: Callable[[int, dict[str, Any]], None] | None = None,
     max_frames: int | None = None,
+    lock: threading.Lock | threading.RLock | None = None,
 ) -> RecordResult:
     """Capture a screenshot every ``interval_ms`` for ``duration_s`` seconds.
 
@@ -109,15 +111,19 @@ def record_screen(
         frame_start = time.monotonic()
         status = ""
         try:
-            if wait_trigger:
-                if trigger is None:
-                    raise DhoCaptureError("wait_trigger requires a TriggerController")
-                trigger.single()
-                status = trigger.wait_trigger()
-            else:
-                status = trigger.status() if trigger is not None else ""
+            # 设备访问（触发 + 截图）必须独占：pyvisa/libusb 非线程安全，
+            # 与 HTTP 轮询并发访问同一设备会导致底层崩溃（WinError 10053 / 段错误）。
+            # 帧间 sleep 不持锁，页面查询仍可穿插。
+            with lock if lock is not None else nullcontext():
+                if wait_trigger:
+                    if trigger is None:
+                        raise DhoCaptureError("wait_trigger requires a TriggerController")
+                    trigger.single()
+                    status = trigger.wait_trigger()
+                else:
+                    status = trigger.status() if trigger is not None else ""
 
-            payload = capture_image(transport, fmt)
+                payload = capture_image(transport, fmt)
             name = _frame_name(seq, fmt)
             (out / name).write_bytes(payload)
             entry = {

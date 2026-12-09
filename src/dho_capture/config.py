@@ -81,6 +81,30 @@ class WebuiConfig:
 
 
 @dataclass
+class SerialSyncConfig:
+    """Evidence-chain sync options (doc/plan2.md §4)."""
+
+    session_root: str = "captures/sessions"
+    queue_max: int = 50000
+    hit_queue_max: int = 2000
+    freeze_before_capture: bool = True
+    png_metadata: bool = True
+    max_line_bytes: int = 4096
+    reconnect_ms: int = 1000
+    poll_interval_ms: int = 5
+    waveform_channels: list[str] = field(default_factory=lambda: ["CHANnel1"])
+    waveform_mode: str = "RAW"
+    waveform_points: int = 20000
+    waveform_format: str = "WORD"
+    align_bus: int | None = None       # 0/None disables BUS reconstruction
+    align_channel: str = "CHANnel2"
+    align_baudrate: int = 115200
+    align_threshold_v: float = 1.65
+    tolerance_s: float = 0.2
+    enabled: bool = False              # runtime start on service boot
+
+
+@dataclass
 class SerialConfig:
     enable: bool = False
     port: str = "COM3"
@@ -90,7 +114,10 @@ class SerialConfig:
     stopbits: int = 1
     log_dir: str = "logs/serial"
     buffer_lines: int = 2000
+    max_line_bytes: int = 4096
+    reconnect_ms: int = 1000
     rules: list[SerialRule] = field(default_factory=list)
+    sync: SerialSyncConfig = field(default_factory=SerialSyncConfig)
 
 
 @dataclass
@@ -134,7 +161,7 @@ def load_config(path: str | Path) -> Config:
 
     # Serial rules: array-of-tables with optional nested params table.
     serial_raw = section("serial")
-    serial_data = {k: v for k, v in serial_raw.items() if k != "rules"}
+    serial_data = {k: v for k, v in serial_raw.items() if k not in ("rules", "sync")}
     rules: list[SerialRule] = []
     for entry in serial_raw.get("rules", []):
         if not isinstance(entry, dict):
@@ -144,6 +171,10 @@ def load_config(path: str | Path) -> Config:
                 raise ConfigError(f"[serial.rules] missing required field: {required}")
         rules.append(SerialRule(**entry))
     serial_data["rules"] = rules
+    sync_raw = serial_raw.get("sync", {})
+    if not isinstance(sync_raw, dict):
+        raise ConfigError("[serial.sync] must be a table")
+    serial_data["sync"] = _build(SerialSyncConfig, sync_raw, "serial.sync")
 
     storage = _build(StorageConfig, section("storage"), "storage")
     if storage.format.lower() not in ("csv", "json", "tsv"):

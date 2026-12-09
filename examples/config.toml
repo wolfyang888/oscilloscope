@@ -71,6 +71,27 @@ parity = "N"
 stopbits = 1
 log_dir = "logs/serial"
 buffer_lines = 2000
+max_line_bytes = 4096
+reconnect_ms = 1000
+
+# Evidence-chain sync (plan2.md): serial-log rows <-> waveform/image.
+[serial.sync]
+session_root = "captures/sessions"
+queue_max = 50000
+hit_queue_max = 2000
+freeze_before_capture = true
+png_metadata = true
+poll_interval_ms = 5
+waveform_channels = ["CHANnel1"]
+waveform_mode = "RAW"
+waveform_points = 20000
+waveform_format = "WORD"
+align_bus = 0              # 0 = disable BUS reconstruction; 1 = configure :BUS1 RS232
+align_channel = "CHANnel2"
+align_baudrate = 115200
+align_threshold_v = 1.65
+tolerance_s = 0.2
+enabled = false
 
 [[serial.rules]]
 name = "error_keyword"

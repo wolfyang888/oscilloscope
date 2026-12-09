@@ -62,6 +62,38 @@ def test_record_screen_waits_for_trigger_per_frame(tmp_path):
     assert scope.wrote(":SINGle")
 
 
+def test_record_screen_uses_supplied_lock(tmp_path):
+    """录屏每帧必须持锁访问设备，防止与 HTTP 轮询并发导致底层崩溃。"""
+
+    class CountingLock:
+        def __init__(self):
+            self.enters = 0
+            self.exits = 0
+            self._real = __import__("threading").RLock()
+
+        def __enter__(self):
+            self._real.acquire()
+            self.enters += 1
+            return self
+
+        def __exit__(self, *args):
+            self.exits += 1
+            self._real.release()
+
+    lock = CountingLock()
+    result = record_screen(
+        FakeScope(),
+        tmp_path / "s_lock",
+        interval_ms=10,
+        duration_s=5.0,
+        max_frames=3,
+        lock=lock,
+    )
+    assert result.frame_count == 3
+    assert lock.enters >= 3, "每帧都应进入设备锁"
+    assert lock.enters == lock.exits, "锁必须成对释放"
+
+
 def test_waveform_recording_clamps_to_device_max():
     scope = FakeScope()
     out = start_waveform_recording(scope, frames=500, interval_s=0.01)

@@ -115,6 +115,93 @@ class ScopeService:
                 self.transport = None
             self.state.connected = False
 
+    # ----- runtime connection configuration (Web UI) -----------------
+    def list_connections(self) -> dict[str, Any]:
+        """Return current connection settings (fast; no device enumeration)."""
+        from .platforms import os_name
+
+        return {
+            "ok": True,
+            "mode": self.config.connection.mode,
+            "ip": self.config.connection.ip,
+            "port": self.config.connection.port,
+            "vid": f"0x{self.config.connection.vid:04X}",
+            "pid": f"0x{self.config.connection.pid:04X}",
+            "platform": os_name(),
+            "active": self.scope_info(),
+        }
+
+    def scan_connections(self) -> dict[str, Any]:
+        """Enumerate USB/LAN resources on demand (can be slow)."""
+        from .cli import _list_usb  # local import avoids CLI<->server cycle
+
+        try:
+            usb = _list_usb(self.config)
+        except Exception as exc:  # noqa: BLE001
+            usb = {"resources": [], "count": 0, "error": str(exc)}
+        return {
+            "ok": True,
+            "usb_resources": usb.get("resources", []),
+            "usb_count": usb.get("count", 0),
+            "platform": usb.get("platform", ""),
+            "hint": "LAN: fill IP and choose socket/lan mode; "
+                    "USB: install WinUSB driver (Zadig) or pyvisa-py.",
+        }
+
+    def configure_connection(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Apply USB/LAN/socket settings from the UI and reconnect.
+
+        Accepted keys: mode(auto|usb|lan|socket), ip, port, resource, vid, pid,
+        serial, timeout_ms.  The change is in-memory for this process only
+        (persist by editing examples/config.toml).
+        """
+        from .cli import make_transport
+
+        conn = self.config.connection
+        with self.lock:
+            if self.transport is not None:
+                try:
+                    self.transport.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self.transport = None
+            self.state.connected = False
+
+            if "mode" in payload:
+                mode = str(payload["mode"]).lower()
+                if mode not in ("auto", "usb", "lan", "socket"):
+                    raise DhoCaptureError(f"invalid connection mode: {mode}")
+                conn.mode = mode
+            for key in ("ip", "resource", "serial"):
+                if key in payload:
+                    setattr(conn, key, str(payload[key]))
+            for key in ("port", "vid", "pid", "timeout_ms"):
+                if key in payload:
+                    setattr(conn, key, int(payload[key]))
+            if not conn.ip and conn.mode in ("lan", "socket"):
+                raise DhoCaptureError("LAN/socket mode requires an IP address")
+
+            transport, desc = make_transport(self.config)
+            transport.connect(desc)
+            info = identify(transport)
+            ensure_supported(info)
+            self.transport = transport
+            self.state.connected = True
+            self.state.resource = desc
+            self.state.idn = info.raw
+            self.state.model = info.model
+            self.state.firmware = info.firmware
+            self.state.error = ""
+            self.trigger_cfg = self.config.trigger
+            return {
+                "ok": True,
+                "mode": conn.mode,
+                "resource": desc,
+                "idn": info.raw,
+                "model": info.model,
+                "transport": type(transport).__name__,
+            }
+
     def _require_transport(self):
         if self.transport is None:
             if not self.connect():
@@ -294,6 +381,7 @@ class ScopeService:
                     trigger=self.trigger(),
                     stop_event=job.stop_event,
                     on_frame=lambda n, entry: setattr(job, "frames", n),
+                    lock=self.lock,
                 )
                 job.result = result
             except Exception as exc:  # noqa: BLE001
@@ -606,11 +694,29 @@ CONSOLE_HTML = """<!doctype html>
  .chbox{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:12px}
  .chbox label{margin:0;white-space:nowrap;color:#e6edf3}
  .chbox input{width:auto}
+ .ruleRow{display:flex;gap:4px;margin:5px 0}
+ .ruleRow input,.ruleRow select{min-width:0;font-size:11px;padding:4px}
+ .ruleRow input[type=text]{flex:1.4}.ruleRow input[type=number]{flex:.5}
+ .ruleRow button{width:auto;margin:0;padding:4px 7px;flex:0 0 auto}
+ .mini{font-size:10px;color:#8b949e}
 </style></head><body>
 <header><span class="dot" id="dot"></span><h1>DHO924S 控制台</h1>
 <span id="idn" style="font-size:12px;color:#8b949e"></span></header>
 <main>
  <div>
+  <div class="card"><h2>设备连接（USB / LAN）</h2>
+   <div class="row">
+    <select id="connMode"><option value="auto">auto</option><option value="usb">USB TMC</option><option value="lan">LAN VXI-11</option><option value="socket">LAN Socket</option></select>
+    <input id="connIp" placeholder="示波器 IP，如 192.168.1.100">
+   </div>
+   <div class="row">
+    <input id="connPort" type="number" value="5025" title="SCPI socket 端口">
+    <input id="connVid" value="0x1AB1" title="USB VID">
+    <input id="connPid" value="0x044C" title="USB PID">
+   </div>
+   <div class="row"><button onclick="listConnections()">扫描设备</button><button class="primary" onclick="applyConnection()">应用并连接</button></div>
+   <pre id="connOut">未连接。选择 USB 或填写 IP 后点「应用并连接」。</pre>
+  </div>
   <div class="card"><h2>屏幕预览 / 波形数据</h2>
    <div class="tabs"><button id="tabShot" class="sel" onclick="switchTab('shot')">屏幕截图</button><button id="tabWave" onclick="switchTab('wave')">波形数据</button></div>
    <div id="shotPane"><img id="preview" alt="preview">
@@ -637,7 +743,7 @@ CONSOLE_HTML = """<!doctype html>
      <button onclick="saveCursorSample()">保存光标采样点</button>
     </div>
     <div class="row">
-     <button onclick="wavePan(-0.25)">← 前移</button><button onclick="wavePan(0.25)">后移 →</button>
+     <button onclick="wavePan(-0.1)">← 前移</button><button onclick="wavePan(0.1)">后移 →</button>
      <button onclick="waveZoomFactor(0.6)">放大</button><button onclick="waveZoomFactor(1.6)">缩小</button>
      <button onclick="waveReset()">复位</button>
     </div>
@@ -656,6 +762,15 @@ CONSOLE_HTML = """<!doctype html>
    <button onclick="fire()">强制触发</button>
    <button class="primary" onclick="waitTrigger()">等待触发并截图</button>
    <pre id="trigOut"></pre></div>
+  <div class="card"><h2>串口日志规则触发（证据链）</h2>
+   <label>串口端口 / 波特率</label>
+   <div class="row"><input id="syPort" placeholder="COM5"><input id="syBaud" type="number" value="115200"></div>
+   <label>规则（名称 / 匹配 / 关键字或正则 / 动作 / 冷却ms）</label>
+   <div id="ruleRows"></div>
+   <button onclick="addRule()">+ 添加规则</button>
+   <div class="row"><button class="primary" onclick="syncStart()">启动联动</button><button class="warn" onclick="syncStop()">停止并生成报告</button></div>
+   <div class="row"><button onclick="syncReport()">打开证据报告</button><button onclick="syncVerify()">链校验</button></div>
+   <pre id="syncOut">未启动。配置规则后点「启动联动」。</pre></div>
   <div class="card"><h2>录屏</h2>
    <div class="row"><div><label>间隔 (ms)</label><input id="interval" type="number" value="500"></div>
    <div><label>时长 (s)</label><input id="duration" type="number" value="10"></div></div>
@@ -690,6 +805,9 @@ function fmtTime(s){
  return s.toFixed(6)+' s';
 }
 const COLORS=['#58a6ff','#f0883e','#3fb950','#d2a8ff','#79c0ff','#ff7b72'];
+// 示波器通道标准色：CH1 黄 / CH2 蓝 / CH3 紫 / CH4 青 / MATH 白
+const CHCOLOR={'CHANnel1':'#ffd700','CHANnel2':'#58a6ff','CHANnel3':'#d2a8ff','CHANnel4':'#39d0d8','MATH1':'#e6edf3'};
+function colorOf(ch,si){return CHCOLOR[ch]||COLORS[si%COLORS.length];}
 function selectedChannels(){
  const map=[['ch1','CHANnel1'],['ch2','CHANnel2'],['ch3','CHANnel3'],['ch4','CHANnel4'],['chm1','MATH1']];
  const ch=map.filter(p=>document.getElementById(p[0]).checked).map(p=>p[1]);
@@ -722,7 +840,7 @@ function drawWave(){
  for(let g=1;g<10;g++){const gx=Math.round(w*g/10)+0.5;ctx.beginPath();ctx.moveTo(gx,0);ctx.lineTo(gx,h);ctx.stroke();}
  series.forEach((s,si)=>{
   const vv=s.voltages;
-  ctx.strokeStyle=COLORS[si%COLORS.length];ctx.lineWidth=1.2;ctx.beginPath();
+  ctx.strokeStyle=colorOf(s.channel,si);ctx.lineWidth=1.2;ctx.beginPath();
   for(let x=0;x<w;x++){
    const i0=a+Math.floor(x/w*(b-a+1)),i1=Math.min(b,a+Math.floor((x+1)/w*(b-a+1))-1);
    let mn=Infinity,mx=-Infinity;
@@ -738,13 +856,15 @@ function drawWave(){
  ctx.fillText(fmtTime(t[a]),6,h-6);ctx.fillText(fmtTime(t[b]),w-92,h-6);
  ctx.fillText(hi.toFixed(3)+' V',6,14);ctx.fillText(lo.toFixed(3)+' V',6,h-26);
  ctx.font='12px sans-serif';
- series.forEach((s,si)=>{ctx.fillStyle=COLORS[si%COLORS.length];ctx.fillText(s.channel.replace('CHANnel','CH'),w-90,16+si*15);});
+ series.forEach((s,si)=>{ctx.fillStyle=colorOf(s.channel,si);ctx.fillText(s.channel.replace('CHANnel','CH'),w-90,16+si*15);});
 }
 function updateReadout(){
  if(!WAVE)return;
  const i=clamp(cursor,0,WAVE.points-1);
- const vals=seriesList().map(s=>s.channel.replace('CHANnel','CH')+'='+s.voltages[i].toFixed(5)+'V').join('   ');
- document.getElementById('wvReadout').textContent='索引 '+i+'/'+WAVE.points+'    时间 '+fmtTime(WAVE.times[i])+'    间隔 '+fmtTime(WAVE.preamble.xincrement)+'    '+vals;
+ const head='索引 '+i+'/'+WAVE.points+'    时间 '+fmtTime(WAVE.times[i])+'    间隔 '+fmtTime(WAVE.preamble.xincrement)+'　';
+ // 每个通道的数值按示波器标准色显示，与曲线/图例一致
+ const vals=seriesList().map((s,si)=>'<span style="color:'+colorOf(s.channel,si)+'">'+s.channel.replace('CHANnel','CH')+'='+s.voltages[i].toFixed(5)+'V</span>').join('　');
+ document.getElementById('wvReadout').innerHTML=head+vals;
 }
 function drawBoth(){drawWave();updateReadout();}
 function idxAt(e){const r=canvas.getBoundingClientRect();return clamp(Math.round(view.a+(e.clientX-r.left)/r.width*(view.b-view.a)),0,WAVE.points-1);}
@@ -780,8 +900,25 @@ function zoomAt(idx,factor){
  let a=clamp(Math.round(idx-span/2),0,n-1-span);view={a,b:a+span};drawBoth();
 }
 function waveZoomFactor(f){if(WAVE)zoomAt(cursor,f);}
-function wavePan(frac){if(!WAVE)return;const span=view.b-view.a,shift=Math.round(span*frac);
- const a=clamp(view.a+shift,0,WAVE.points-1-span);view={a,b:a+span};drawBoth();}
+function wavePan(frac){
+ if(!WAVE)return;
+ const n=WAVE.points;
+ // 全量程时 view 已覆盖全部采样点，没有可平移空间(upper=0)，
+ // 先收缩到 80% 让前移/后移真正生效。
+ let span=view.b-view.a;
+ if(span>=n-1){
+  span=clamp(Math.round(n*0.5),8,n-1);
+  const a0=clamp(Math.round(cursor-span/2),0,n-1-span);
+  view={a:a0,b:a0+span};
+ }
+ const shift=Math.round(span*frac);
+ const a=clamp(view.a+shift,0,n-1-span);
+ if(a===view.a){out('wvMsg',frac<0?'已到最左端（无更多数据）':'已到最右端（无更多数据）');return;}
+ view={a,b:a+span};
+ // 光标跟随视图，保持可见并让 readout 数值同步更新
+ cursor=clamp(cursor+shift,a,a+span);
+ drawBoth();
+}
 function waveReset(){if(!WAVE)return;view={a:0,b:WAVE.points-1};cursor=Math.floor(WAVE.points/2);drawBoth();}
 async function resumeRun(){out('wvMsg',await post('/api/v1/trigger/run'));}
 async function loadWavePreview(){
@@ -820,6 +957,54 @@ async function refreshSnaps(){
    box.appendChild(b);});
  }catch(e){}
 }
+// ---- 设备连接（USB / LAN）----
+async function listConnections(){
+ out('connOut','扫描 USB 设备中…');
+ const d=await j('/api/v1/connections/scan');
+ out('connOut',{usb_resources:d.usb_resources,usb_count:d.usb_count,
+  platform:d.platform,hint:d.hint});}
+async function applyConnection(){
+ const hex=s=>{const n=parseInt(s,0);return Number.isNaN(n)?0:n;};
+ const body={mode:document.getElementById('connMode').value,
+  ip:document.getElementById('connIp').value.trim(),
+  port:parseInt(document.getElementById('connPort').value)||5025,
+  vid:hex(document.getElementById('connVid').value),
+  pid:hex(document.getElementById('connPid').value)};
+ out('connOut','连接中…');out('connOut',await post('/api/v1/connections',body));}
+
+// ---- 串口日志规则触发 ----
+const MATCHES=['contains','regex','equals','startswith','threshold'];
+const ACTIONS=['trigger_capture','capture','record_screen'];
+let ruleSeq=0;
+function addRule(r){
+ r=r||{name:'rule'+(++ruleSeq),match:'contains',pattern:'ERROR|FAULT',action:'trigger_capture',cooldown_ms:2000};
+ const box=document.getElementById('ruleRows');const d=document.createElement('div');d.className='ruleRow';
+ d.innerHTML='<input type="text" class="rName" value="'+r.name+'" title="规则名">'+
+  '<select class="rMatch">'+MATCHES.map(m=>'<option'+(m===r.match?' selected':'')+'>'+m+'</option>').join('')+'</select>'+
+  '<input type="text" class="rPattern" value="'+String(r.pattern).replace(/"/g,'&quot;')+'" title="关键字或正则">'+
+  '<select class="rAction">'+ACTIONS.map(a=>'<option'+(a===r.action?' selected':'')+'>'+a+'</option>').join('')+'</select>'+
+  '<input type="number" class="rCool" value="'+(r.cooldown_ms||2000)+'" title="冷却ms">'+
+  '<button onclick="this.parentNode.remove()">×</button>';
+ box.appendChild(d);}
+function collectRules(){
+ return Array.from(document.querySelectorAll('#ruleRows .ruleRow')).map(d=>({
+  name:d.querySelector('.rName').value,match:d.querySelector('.rMatch').value,
+  pattern:d.querySelector('.rPattern').value,action:d.querySelector('.rAction').value,
+  cooldown_ms:parseInt(d.querySelector('.rCool').value)||2000,enabled:true}));}
+async function syncStart(){
+ const rules=collectRules();
+ if(!rules.length){out('syncOut','请至少添加一条规则');return;}
+ const body={port:document.getElementById('syPort').value.trim(),
+  baudrate:parseInt(document.getElementById('syBaud').value)||115200,rules:rules};
+ const applied=await post('/api/v1/serial/sync/rules',{rules:rules});
+ if(!applied.ok){out('syncOut',applied);return;}
+ out('syncOut','启动中…');out('syncOut',await post('/api/v1/serial/sync/start',body));}
+async function syncStop(){out('syncOut',await post('/api/v1/serial/sync/stop'));}
+async function syncReport(){const d=await post('/api/v1/serial/sync/report',{});
+ if(d.ok)window.open(d.url,'_blank');else out('syncOut',d);}
+async function syncVerify(){out('syncOut',await post('/api/v1/serial/sync/verify',{}));}
+addRule({name:'error_keyword',match:'contains',pattern:'ERROR|FAULT',action:'trigger_capture',cooldown_ms:2000});
+
 async function setTrigger(){
  out('trigOut',await post('/api/v1/trigger',{source:document.getElementById('source').value,slope:document.getElementById('slope').value,level:parseFloat(document.getElementById('level').value),sweep:document.getElementById('sweep').value}));}
 async function fire(){out('trigOut',await post('/api/v1/trigger/fire'));}
@@ -835,17 +1020,35 @@ async function tick(){
   document.getElementById('idn').textContent=s.idn||s.error||'未连接';
   if(currentTab==='shot'&&!document.hidden)refresh();
  }catch(e){}
+ try{const y=await j('/api/v1/serial/sync/status');
+  if(y.running){document.getElementById('syPort').value=y.serial.port||'';
+   document.getElementById('syBaud').value=y.serial.baudrate||115200;
+   out('syncOut',{running:true,session:y.session,hits:y.hits,captures:y.captures,
+    events:y.events,raw_queue:y.raw_queue,hit_queue:y.hit_queue,
+    lines:y.serial.lines,dropped:y.serial.dropped});}
+ }catch(e){}
 }
 setInterval(tick,3000);tick();
+j('/api/v1/connections').then(d=>{if(d.active&&d.active.connected){
+ out('connOut','已连接: '+d.active.resource+'  ('+d.active.model+')');}}).catch(()=>{});
 j('/api/v1/files').then(f=>out('files',f.files.slice(-12))).catch(()=>{});
 refreshSnaps();
 window.addEventListener('resize',()=>{if(currentTab==='wave'){drawWave();}});
+// 勾选通道后自动重新取数，避免画布停留在旧的通道组合
+let chTimer=null;
+document.querySelectorAll('#ch1,#ch2,#ch3,#ch4,#chm1').forEach(el=>{
+ el.addEventListener('change',()=>{
+  if(currentTab!=='wave'||!WAVE)return;
+  clearTimeout(chTimer);chTimer=setTimeout(()=>loadWavePreview(),150);
+ });
+});
 </script></body></html>
 """
 
 
 class Handler(BaseHTTPRequestHandler):
     service: ScopeService
+    sync: Any = None  # SerialSyncService, attached by build_server
     server_version = "dho-capture/0.1"
 
     # quiet-ish logging
@@ -926,6 +1129,22 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/scope":
             self._json(200, {"ok": True, **self.service.scope_info()})
             return
+        if path == "/api/v1/connections":
+            self._guard(lambda: self.service.list_connections())
+            return
+        if path == "/api/v1/connections/scan":
+            self._guard(lambda: self.service.scan_connections())
+            return
+        if path == "/api/v1/serial/sync/status":
+            self._guard(lambda: self.sync.status() if self.sync else {"ok": False, "error": "sync service unavailable"})
+            return
+        if path == "/api/v1/events":
+            self._guard(lambda: self._list_events(query))
+            return
+        if path.startswith("/api/v1/serial/sync/sessions/") and path.endswith("/report"):
+            rel = path[len("/api/v1/serial/sync/sessions/"):-len("/report")]
+            self._guard(lambda: self._serve_session_file(rel, "report.html", "text/html; charset=utf-8"))
+            return
         if path == "/api/v1/capture/preview":
             self._guard(lambda: self._send(200, self.service.preview("PNG"), "image/png"))
             return
@@ -959,6 +1178,64 @@ class Handler(BaseHTTPRequestHandler):
         }.get(suffix, "application/octet-stream")
         self._send(200, target.read_bytes(), ctype)
 
+    def _sync_call(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.sync is None:
+            raise DhoCaptureError("serial sync service unavailable")
+        if action == "start":
+            return self.sync.start(payload)
+        if action == "stop":
+            return self.sync.stop()
+        if action == "set_rules":
+            return self.sync.set_rules(payload.get("rules", []))
+        if action == "test_rule":
+            return self.sync.test_rule(
+                str(payload.get("pattern", "")), str(payload.get("match", "contains")),
+                str(payload.get("sample", "")), dict(payload.get("params") or {}),
+            )
+        if action in ("report", "verify"):
+            from .report import write_report
+            from .verify import write_verify_report, verify_session
+
+            if self.sync.store is None:
+                raise DhoCaptureError("no active serial sync session")
+            if action == "report":
+                path = write_report(self.sync.store)
+                return {"ok": True, "path": str(path),
+                        "url": f"/api/v1/serial/sync/sessions/{self.sync.state.session}/report"}
+            result = verify_session(self.sync.store)
+            write_verify_report(result, self.sync.store)
+            return {"ok": result["ok"], **result}
+        raise DhoCaptureError(f"unknown sync action: {action}")
+
+    def _list_events(self, query: dict[str, list[str]]) -> dict[str, Any]:
+        from .evidence import EvidenceChain
+
+        if self.sync is None or self.sync.store is None:
+            return {"ok": True, "count": 0, "events": []}
+        records = EvidenceChain.load(self.sync.store.events_path)
+        rule_filter = query.get("rule", [None])[0]
+        events = [r for r in records if r.get("type") in (None, "hit")]
+        if rule_filter:
+            events = [r for r in events if (r.get("hit") or {}).get("rule") == rule_filter]
+        limit = int(query.get("limit", [200])[0])
+        offset = int(query.get("offset", [0])[0])
+        return {
+            "ok": True, "count": len(events),
+            "events": events[offset:offset + limit],
+            "chain_ok": all(
+                r.get("prev_hash", "") == (events[i - 1].get("digest", "") if i else "0" * 64)
+                for i, r in enumerate(events)
+            ) if events else True,
+        }
+
+    def _serve_session_file(self, sid: str, name: str, ctype: str) -> None:
+        root = self.service.config.serial.sync.session_root
+        base = Path(root).resolve()
+        target = (base / sid / name).resolve()
+        if not str(target).startswith(str(base)) or not target.is_file():
+            raise DhoCaptureError(f"Session file not found: {sid}/{name}")
+        self._send(200, target.read_bytes(), ctype)
+
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
         routes: dict[str, Callable[[dict[str, Any]], Any]] = {
@@ -977,6 +1254,13 @@ class Handler(BaseHTTPRequestHandler):
             "/api/v1/external/stop": self.service.external_stop,
             "/api/v1/waveform/snapshot": self.service.waveform_snapshot,
             "/api/v1/waveform/sample": self.service.save_cursor_sample,
+            "/api/v1/connections": self.service.configure_connection,
+            "/api/v1/serial/sync/start": lambda b: self._sync_call("start", b),
+            "/api/v1/serial/sync/stop": lambda b: self._sync_call("stop", b),
+            "/api/v1/serial/sync/rules": lambda b: self._sync_call("set_rules", b),
+            "/api/v1/serial/sync/rules/test": lambda b: self._sync_call("test_rule", b),
+            "/api/v1/serial/sync/report": lambda b: self._sync_call("report", b),
+            "/api/v1/serial/sync/verify": lambda b: self._sync_call("verify", b),
         }
         handler = routes.get(path)
         if handler is None:
@@ -985,8 +1269,8 @@ class Handler(BaseHTTPRequestHandler):
         self._guard(lambda: handler(self._body()))
 
 
-def build_server(service: ScopeService, host: str, port: int) -> ThreadingHTTPServer:
-    handler = type("BoundHandler", (Handler,), {"service": service})
+def build_server(service: ScopeService, host: str, port: int, sync: Any = None) -> ThreadingHTTPServer:
+    handler = type("BoundHandler", (Handler,), {"service": service, "sync": sync})
     return ThreadingHTTPServer((host, port), handler)
 
 
@@ -996,7 +1280,15 @@ def serve(config: Config, factory: TransportFactory, host: str = "", port: int =
     service = ScopeService(factory, config)
     if not service.connect():
         print(f"[serve] 设备未连接，采集接口将返回 503：{service.state.error}", flush=True)
-    httpd = build_server(service, host, port)
+
+    from .serial_service import SerialSyncService
+
+    sync = SerialSyncService(config, factory)
+    if config.serial.sync.enabled:
+        result = sync.start({})
+        print(f"[serve] 串口联动已启动：{result}", flush=True)
+
+    httpd = build_server(service, host, port, sync)
     print(f"[serve] 控制台 http://{host}:{port}/  (Ctrl+C 退出)", flush=True)
     try:
         httpd.serve_forever()
@@ -1004,5 +1296,7 @@ def serve(config: Config, factory: TransportFactory, host: str = "", port: int =
         print("\n[serve] 停止", flush=True)
     finally:
         httpd.shutdown()
+        if sync.state.running:
+            sync.stop()
         service.close()
     return 0

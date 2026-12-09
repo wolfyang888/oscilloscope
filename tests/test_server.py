@@ -160,3 +160,44 @@ def test_cursor_sample_saved_to_configured_dir(tmp_path):
     target = tmp_path / "samples" / result["file"]
     assert target.exists()
     assert "voltage_v" in target.read_text(encoding="utf-8")
+
+
+def test_list_connections_is_fast_and_shape(tmp_path):
+    """Connection panel must not enumerate hardware on every poll."""
+    service = _service(tmp_path)
+    info = service.list_connections()
+    assert info["ok"] is True
+    assert info["mode"] in ("auto", "usb", "lan", "socket")
+    assert "usb_resources" not in info  # enum moved to scan_connections
+    assert info["active"]["connected"] is True
+
+
+def test_configure_connection_rejects_bad_mode(tmp_path):
+    service = _service(tmp_path)
+    with pytest.raises(DhoCaptureError, match="invalid connection mode"):
+        service.configure_connection({"mode": "bogus"})
+    with pytest.raises(DhoCaptureError, match="requires an IP"):
+        service.configure_connection({"mode": "socket"})
+
+
+def test_configure_connection_lan_with_injected_transport(tmp_path, monkeypatch):
+    """Applying LAN settings creates a fresh transport and re-identifies."""
+    import dho_capture.cli as cli
+
+    service = _service(tmp_path)
+    scope = FakeScope()
+    calls = {}
+
+    def fake_make_transport(cfg):
+        calls["ip"] = cfg.connection.ip
+        calls["port"] = cfg.connection.port
+        return scope, "1.2.3.4:5025"
+
+    monkeypatch.setattr(cli, "make_transport", fake_make_transport)
+    result = service.configure_connection({
+        "mode": "socket", "ip": "1.2.3.4", "port": 5025,
+    })
+    assert result["ok"] is True
+    assert result["model"] == "DHO924S"
+    assert calls["ip"] == "1.2.3.4"
+    assert service.state.connected is True

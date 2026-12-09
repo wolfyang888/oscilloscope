@@ -33,3 +33,7 @@ Thumbs.db
 
 # WorkBuddy internal data
 .workbuddy/
+
+# Spreadsheet generation scratch (materials + build scripts)
+.sheet-materials/
+doc/.bug.ref/

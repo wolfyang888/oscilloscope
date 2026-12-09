@@ -105,6 +105,37 @@ def build_parser() -> argparse.ArgumentParser:
     svc = sub.add_parser("serve", help="Start the local HTTP service and Web console")
     svc.add_argument("--host", default="", help="Bind address (default from config: 127.0.0.1)")
     svc.add_argument("--port", type=int, default=0, help="Bind port (default from config: 8765)")
+
+    # --- plan2.md stages 14-18: serial-sync evidence chain ---------------
+    ss = sub.add_parser("serial-sync", help="Serial-log ↔ waveform evidence chain")
+    ss_sub = ss.add_subparsers(dest="sync_action", required=True)
+    ss_run = ss_sub.add_parser("run", help="Run a serial-triggered capture session")
+    ss_run.add_argument("--port", default="", help="Serial port (overrides config)")
+    ss_run.add_argument("--baudrate", type=int, default=0, help="Baud rate (overrides config)")
+    ss_run.add_argument("--session", default="", help="Session directory name")
+    ss_run.add_argument("--duration", type=float, default=0.0,
+                        help="Auto-stop after N seconds (0 = until Ctrl+C)")
+    ss_run.add_argument("--no-scope", action="store_true", help="Log only; skip scope capture")
+    ss_sub.add_parser("report", help="Regenerate report + csv for the last session")
+    ss_sub.add_parser("verify", help="Verify the evidence chain of the last session")
+
+    bus = sub.add_parser("bus", help="Oscilloscope RS232 BUS decoding")
+    bus_sub = bus.add_subparsers(dest="bus_action", required=True)
+    ben = bus_sub.add_parser("enable", help="Configure an RS232 decoder")
+    ben.add_argument("--bus", type=int, default=1)
+    ben.add_argument("--tx", default="CHANnel2")
+    ben.add_argument("--baud", type=int, default=115200)
+    ben.add_argument("--threshold", type=float, default=1.65)
+    bdump = bus_sub.add_parser("dump", help="Export the decoded event table")
+    bdump.add_argument("--bus", type=int, default=1)
+    bdump.add_argument("--output", default="", help="CSV output path")
+
+    al = sub.add_parser("align", help="Clock calibration")
+    al_sub = al.add_subparsers(dest="align_action", required=True)
+    alc = al_sub.add_parser("calibrate", help="Measure calibration and write calibration.json")
+    alc.add_argument("--method", default="rtt", choices=["rtt", "gpio"])
+    alc.add_argument("--samples", type=int, default=20)
+    alc.add_argument("--output", default="", help="calibration.json path")
     return parser
 
 
@@ -478,6 +509,129 @@ def _run_record_screen(args: argparse.Namespace, config: Config, transport, reso
 
 
 
+def _run_sync_commands(args: argparse.Namespace) -> int:
+    """Handle serial-sync / bus / align subcommands (plan2.md stages 14-18)."""
+    config = _prepare_config(args)
+
+    if args.command == "bus":
+        transport, desc = make_transport(config)
+        try:
+            transport.connect(desc)
+            from .bus_decode import configure_rs232, parse_bus_table
+
+            if args.bus_action == "enable":
+                cmds = configure_rs232(
+                    transport, bus=args.bus, channel=args.tx,
+                    baudrate=args.baud, threshold_v=args.threshold,
+                )
+                print(json.dumps({"ok": True, "resource": desc, "commands": cmds},
+                                 ensure_ascii=False, indent=2))
+                return 0
+            if args.bus_action == "dump":
+                raw = transport.query_binary(f":BUS{args.bus}:DATA?")
+                events = parse_bus_table(raw)
+                rows = ["t_s,value"] + [f"{e.t_s:.9g},{e.value}" for e in events]
+                text = "\n".join(rows) + "\n"
+                if args.output:
+                    Path(args.output).write_text(text, encoding="utf-8")
+                    print(json.dumps({"ok": True, "rows": len(events),
+                                      "file": args.output}, ensure_ascii=False))
+                else:
+                    print(text)
+                return 0
+        finally:
+            transport.close()
+        return 1
+
+    if args.command == "align":
+        transport, desc = make_transport(config)
+        try:
+            transport.connect(desc)
+            from .calibrate import calibrate_rtt, save_calibration
+            from .clock import Clock
+
+            if args.align_action == "calibrate":
+                if args.method == "rtt":
+                    cal = calibrate_rtt(transport, Clock(), samples=args.samples)
+                else:
+                    raise DhoCaptureError(
+                        "gpio calibration requires measured deltas; use the Web console "
+                        "or calibrate_gpio_anchor() with firmware SYNC samples"
+                    )
+                out = args.output or str(Path(config.capture.output_dir) / "calibration.json")
+                save_calibration(cal, out)
+                print(json.dumps({"ok": True, "file": out, **cal.as_dict()},
+                                 ensure_ascii=False, indent=2, default=str))
+                return 0
+        finally:
+            transport.close()
+        return 1
+
+    # serial-sync
+    from .serial_service import SerialSyncService
+
+    no_scope = getattr(args, "no_scope", False)
+    factory = (lambda: (None, "")) if no_scope else (lambda: make_transport(config))
+    if no_scope:
+        # Run log-only: reuse a transport factory that raises so sync records
+        # "scope unavailable" and still writes the evidence chain.
+        def factory():  # type: ignore[no-redef]
+            raise ScopeNotConnectedError("--no-scope: scope capture disabled")
+
+    sync = SerialSyncService(config, factory)
+    action = args.sync_action
+
+    if action == "run":
+        payload = {}
+        if args.port:
+            payload["port"] = args.port
+        if args.baudrate:
+            payload["baudrate"] = args.baudrate
+        if args.session:
+            payload["session"] = args.session
+        result = sync.start(payload)
+        print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+        if not result["ok"]:
+            return 1
+        try:
+            if args.duration > 0:
+                time.sleep(args.duration)
+            else:
+                while sync.state.running:
+                    time.sleep(0.5)
+        except KeyboardInterrupt:
+            print("\n[serial-sync] 停止中…", flush=True)
+        finally:
+            stop = sync.stop()
+            print(json.dumps(stop, ensure_ascii=False, indent=2), flush=True)
+        return 0
+
+    if action in ("report", "verify"):
+        from .correlate import SessionStore
+        from .clock import Clock
+        from .report import write_report
+        from .verify import verify_session, write_report_artifacts, write_verify_report
+
+        root = Path(config.serial.sync.session_root)
+        sessions = sorted(p for p in root.glob("*") if p.is_dir()) if root.exists() else []
+        if not sessions:
+            print(json.dumps({"ok": False, "error": "no sessions found"}, ensure_ascii=False))
+            return 1
+        store = SessionStore(root, sessions[-1].name, Clock())
+        if action == "report":
+            write_report_artifacts(store)
+            path = write_report(store)
+            print(json.dumps({"ok": True, "session": sessions[-1].name,
+                              "file": str(path)}, ensure_ascii=False, indent=2))
+            return 0
+        result = verify_session(store)
+        write_verify_report(result, store)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["ok"] else 2
+
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -492,6 +646,9 @@ def main(argv: list[str] | None = None) -> int:
             host=args.host,
             port=args.port,
         )
+
+    if args.command in ("serial-sync", "bus", "align"):
+        return _run_sync_commands(args)
 
     try:
         result = run(args)

@@ -3,7 +3,8 @@
 在 PC 上控制 RIGOL DHO924S 示波器：截图、触发控制、录屏、机内波形录制，并通过本机
 HTTP 服务暴露成 REST 接口和一个网页控制台。通信支持 USB TMC 与 LAN Socket。
 
-完整设计见 [doc/plan.md](doc/plan.md)。
+完整设计见 [doc/plan.md](doc/plan.md)；串口日志与波形/图片的证据链匹配见
+[doc/plan2.md](doc/plan2.md)（阶段 14–18 已实现）。
 
 ## 当前实现状态
 
@@ -17,8 +18,9 @@ HTTP 服务暴露成 REST 接口和一个网页控制台。通信支持 USB TMC 
 | 本机 HTTP 服务 + 网页控制台 | `serve` | 可用，真机验证 |
 | 波形数据读取与 CSV/JSON/TSV 落盘 | `serve` 网页「波形数据」页 / HTTP | 可用，真机验证 |
 | 外部停止 + 波形回溯浏览（光标读采样值） | `POST /api/v1/external/stop` | 可用，真机验证 |
-| 串口规则联动 | — | 仅配置模型，未实现（阶段 11） |
-| LAN 连接 | `--ip` | 本机固件上不可用，见「已知限制」 |
+| 串口规则联动 + 波形/图片证据链 | `serial-sync run` / Web 控制台 | 已实现（阶段 14–18） |
+| BUS 解码同源重建 / 离线复算 / 链校验 | `bus`、`align`、`serial-sync verify` | 已实现，对齐算法单测覆盖；真机需接 CH2 |
+| LAN 连接 | `--ip` / Web 连接面板 | 见「已知限制」 |
 
 下文所有命令示例都在 DHO924S（固件 `00.01.04`，USB 连接）上实际跑通过。
 
@@ -292,6 +294,24 @@ PYTHONPATH=src python -m dho_capture --mode usb serve
 PYTHONPATH=src python -m dho_capture --mode usb serve --host 127.0.0.1 --port 9000
 ```
 
+> **Windows PowerShell 用户**：PowerShell 不支持 `PYTHONPATH=src 命令` 这种「环境变量前缀」写法，会报
+> `无法将"PYTHONPATH=src"项识别为 cmdlet`。而且本机已安装该包，直接 `import dho_capture` 即可，
+> **根本不需要 `PYTHONPATH` 前缀**，去掉即可运行：
+>
+> ```powershell
+> python -m dho_capture --mode usb serve
+> ```
+>
+> 若确实要临时指定源码路径（环境变量只在当前终端窗口有效），用 `$env:` 单独一句：
+>
+> ```powershell
+> $env:PYTHONPATH = "src"
+> python -m dho_capture --mode usb serve
+> ```
+>
+> 本文其余 bash 示例中的 `PYTHONPATH=src` 前缀，在 PowerShell 下同样直接删掉即可；
+> 环境变量设置一律改用 `$env:NAME = "value"`。
+
 也可以用配置文件里的 `[http]` 段：
 
 ```toml
@@ -482,7 +502,53 @@ output_root = "captures"
 4. **单次模式等不到触发**多半是电平不在信号摆幅内，或慢变信号在窄时基下没有边沿，
    见「触发」一节的实测说明。`--force` 可作为兜底。
 5. 外部停止后示波器会保持 STOP，需手动恢复 RUN；RAW 快照点数受内存深度限制。
-6. 串口规则联动仍未实现。
+6. BUS 解码同源重建（方案 B/C）需要把 UART TX 接到 CH2 并共地；`TODO-V1`：
+   RS232 模式下 `:BUS:DATA?` 每字节/每帧的粒度需真机确认。
+7. 未经硬件锚定的对齐只给因果绑定（event_id），不给 µs 级时间定位。
+
+## 串口日志 ↔ 波形证据链（plan2 阶段 14–18）
+
+### Web 控制台（推荐）
+
+```bash
+PYTHONPATH=src python -m dho_capture serve
+# 浏览器打开 http://127.0.0.1:8765/
+```
+
+控制台新增两个面板：
+
+1. **设备连接（USB / LAN）**：选择 `auto/usb/lan/socket`，填 IP 与端口或 VID/PID，
+   点「扫描设备」列出 USB TMC 资源，点「应用并连接」即热切换连接（无需重启服务）。
+2. **串口日志规则触发（证据链）**：填串口端口/波特率，添加规则
+   （名称 / 匹配类型 / 关键字或正则 / 动作 / 冷却 ms），点「启动联动」；
+   命中时自动完成 触发→冻结→BUS 表→波形→截图→内嵌 event_id→追加哈希链。
+   点「停止并生成报告」落盘，再用「打开证据报告」「链校验」复核。
+
+匹配类型：`contains`（`|` 分隔多关键字）、`regex`（捕获组可作参数）、
+`equals`、`startswith`、`threshold`（正则取数 + `op`/`value` 比较）。
+
+### 命令行
+
+```bash
+# 启动一次联动采集（Ctrl+C 结束并自动生成报告）
+PYTHONPATH=src python -m dho_capture serial-sync run --port COM5 --session S1 \
+    --duration 60
+PYTHONPATH=src python -m dho_capture serial-sync run --port COM5 --no-scope  # 仅抓日志
+
+# BUS 解码器配置与导出
+PYTHONPATH=src python -m dho_capture bus enable --bus 1 --tx CHANnel2 --baud 115200
+PYTHONPATH=src python -m dho_capture bus dump --bus 1 --output bus.csv
+
+# 时钟标定 / 报告 / 链校验
+PYTHONPATH=src python -m dho_capture align calibrate --method rtt --samples 20
+PYTHONPATH=src python -m dho_capture serial-sync report
+PYTHONPATH=src python -m dho_capture serial-sync verify   # 返回码 0=通过，2=链断裂
+```
+
+每次会话落在 `captures/sessions/<sid>/`：`events.jsonl`（含 `prev_hash→digest` 链）、
+`waveforms/*.csv`（主证据，含前导码）、`images/*.png`（tEXt 内嵌 event_id）、
+`bus/*.json`、`correlation.csv`、`verify-report.json`、离线 `report.html`。
+第三方仅凭波形 CSV + 前导码即可不连设备复算时间轴。
 
 ## 测试
 
@@ -490,5 +556,7 @@ output_root = "captures"
 pytest
 ```
 
-当前 84 个测试全部通过，覆盖配置解析、IEEE 488.2 块解析、USB/LAN 传输、
-分片截图重组、触发状态机、录屏循环、HTTP 服务与文件访问防护、波形快照、外部停止与多通道读取。
+当前 141 个测试全部通过，覆盖配置解析、IEEE 488.2 块解析、USB/LAN 传输、
+分片截图/波形重组、触发状态机、录屏、HTTP 服务、单调时钟、串口读线程（截断/重连）、
+规则引擎、PNG tEXt 自描述、哈希链篡改定位、BUS 解码与对齐、UART 离线复算、
+交叉验证、报告生成与运行时连接配置。
