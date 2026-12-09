@@ -277,6 +277,10 @@ def test_console_renders_low_point_snapshots_and_marks_selection():
     """
     from dho_capture.server import CONSOLE_HTML
 
+    # Low point count: connect adjacent samples into a polyline (not dots).
+    assert "polyline=(b-a+1)<=w" in CONSOLE_HTML
+    assert "ctx.lineTo(x,y(vv[i]))" in CONSOLE_HTML
+    # High point count: keep the min/max envelope so spikes survive.
     assert "minSpan=(hi-lo)/h" in CONSOLE_HTML
     assert "if(mx-mn<minSpan)mx=mn+minSpan" in CONSOLE_HTML
     assert "let snapSel=''" in CONSOLE_HTML

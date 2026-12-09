@@ -928,20 +928,29 @@ function drawWave(){
  ctx.strokeStyle='#21262d';ctx.lineWidth=1;
  for(let g=1;g<8;g++){const gy=Math.round(h*g/8)+0.5;ctx.beginPath();ctx.moveTo(0,gy);ctx.lineTo(w,gy);ctx.stroke();}
  for(let g=1;g<10;g++){const gx=Math.round(w*g/10)+0.5;ctx.beginPath();ctx.moveTo(gx,0);ctx.lineTo(gx,h);ctx.stroke();}
+ // Fewer visible samples than canvas columns: connect adjacent samples with
+ // a polyline. The previous per-column min/max loop made i0===i1 and drew
+ // zero-length segments, so a 1000-point snapshot showed as scattered dots.
+ // With more samples than columns, keep the min/max envelope so spikes survive.
+ const span=Math.max(1,b-a),polyline=(b-a+1)<=w;
  series.forEach((s,si)=>{
   const vv=s.voltages;
   ctx.strokeStyle=colorOf(s.channel,si);ctx.lineWidth=1.2;ctx.beginPath();
-  for(let x=0;x<w;x++){
-   const i0=a+Math.floor(x/w*(b-a+1)),i1=Math.min(b,a+Math.floor((x+1)/w*(b-a+1))-1);
-   let mn=Infinity,mx=-Infinity;
-   for(let i=i0;i<=i1;i++){if(vv[i]<mn)mn=vv[i];if(vv[i]>mx)mx=vv[i];}
-   if(mn===Infinity)continue;
-   // When samples are fewer than canvas columns, i0===i1 and mn===mx, which
-   // makes a zero-length segment that canvas silently drops. Give every point
-   // at least one pixel of height so low-point-count snapshots still render.
-   const minSpan=(hi-lo)/h;
-   if(mx-mn<minSpan)mx=mn+minSpan;
-   ctx.moveTo(x+0.5,y(mn));ctx.lineTo(x+0.5,y(mx));
+  if(polyline){
+   for(let i=a;i<=b;i++){
+    const x=(i-a)/span*(w-1);
+    if(i===a)ctx.moveTo(x,y(vv[i]));else ctx.lineTo(x,y(vv[i]));
+   }
+  }else{
+   for(let x=0;x<w;x++){
+    const i0=a+Math.floor(x/w*(b-a+1)),i1=Math.min(b,a+Math.floor((x+1)/w*(b-a+1))-1);
+    let mn=Infinity,mx=-Infinity;
+    for(let i=i0;i<=i1;i++){if(vv[i]<mn)mn=vv[i];if(vv[i]>mx)mx=vv[i];}
+    if(mn===Infinity)continue;
+    const minSpan=(hi-lo)/h;
+    if(mx-mn<minSpan)mx=mn+minSpan;
+    ctx.moveTo(x+0.5,y(mn));ctx.lineTo(x+0.5,y(mx));
+   }
   }
   ctx.stroke();
  });
