@@ -1205,6 +1205,8 @@ function replayToggle(){
  const btn=document.getElementById('replayPlay');
  if(RPLAY.timer){clearInterval(RPLAY.timer);RPLAY.timer=null;btn.textContent='▶ 播放';return;}
  if(!RPLAY.frames.length)return;
+ // 上次播放到末帧后 idx 停在末尾；再次播放需从头开始，否则定时器首拍即判定结束。
+ if(RPLAY.idx>=RPLAY.frames.length-1){RPLAY.idx=0;showReplayFrame();}
  btn.textContent='⏸ 暂停';
  const sp=parseFloat(document.getElementById('replaySpeed').value)||1;
  const base=(RPLAY.cur.interval_ms||500)/sp;

@@ -1,8 +1,31 @@
-# 示波器采样数据解码与一致性验证方案（plan3）
+# 示波器采样数据解码与一致性验证方案（plan3，v2）
 
 > 目标：发送方 A 发送数据 A1，经链路传输后被示波器采样得到 B1，对 B1 解码得到 A11，比对 A1 与 A11 是否一致。
-> 本方案基于现有 `plan.md` 的 DHO924S 远程采集能力（尤其是阶段 7 的波形导出），在其上增加"解码 + 比对"闭环。
-> 调研日期：2026-12-09。
+> v1 初稿于 2026-12-09 16:16 生成；本版（v2）于同日 16:50 起逐条对照工程源码、本机 RIGOL 编程手册、sigrok 源码和 GitHub API 审核后改写。
+> 与 `plan2.md` 的区别：plan2 解决"串口日志与波形如何对齐并组成证据链"；本方案解决"发送的原始字节与解码出的字节是否逐一相同"。
+
+---
+
+## 0. v2 审核修订记录
+
+| 序号 | v1 的问题 | v2 的处理 |
+|---|---|---|
+| 1 | 称 `plan.md` 阶段 1~11 "已完成"，依赖写成 numpy、pyserial、pyvisa | 与源码不符。工程实际是标准库实现（仅 pyvisa、pyserial 为可选依赖），HTTP 服务是 `server.py` 内嵌控制台，没有 FastAPI/Vue。已按真实模块重写 §1.4 |
+| 2 | 完全没有提到工程里已有的 `uart_replay.py`、`bus_decode.py`、`waveform.py`，另起炉灶设计了一套 `decode/` 子包 | 改为在现有模块上扩展，见 §4 |
+| 3 | 没有使用示波器自带的硬件解码器 | 手册 p.47 确认 DHO900 内置 `PARallel/RS232/SPI/IIC/LIN/CAN` 解码，`bus_decode.py` 已能读 `:BUS<n>:DATA?`。v2 把它列为首选解码引擎之一 |
+| 4 | 只讲了"模拟通道先做阈值判决"，没提本机还有 16 路数字通道 | 手册 p.426 确认 `:WAVeform:SOURce` 支持 D0~D15（DHO900 系列，需逻辑探头）。已补入 §6.1 |
+| 5 | sigrok "220+ 解码器" | 数字有误。libsigrokdecode 实际为 131 个解码器目录（GitHub API 清点，132 个目录含 1 个公共库）。220+ 是 PXView 自述的数字（含其 C 实现） |
+| 6 | Ripyl "2015 年前后停更" | 无依据。GitHub API 显示最后一次推送为 2019-02-07 |
+| 7 | sigrok 命令 `sigrok-cli ... -O json`，以及 `uart:baud-rate=...` 式写法 | **命令本身不可用**。libsigrok 源码的输出模块中没有 json（只有 analog/ascii/binary/bits/csv/hex/vcd/wav/wavedrom 等）；UART 解码器选项名是 `baudrate`、`data_bits`、`stop_bits`、`tx`、`rx`、`format`。已按源码改正，见 §2.4 |
+| 8 | CLI 写成 `dho-capture verify` | 工程实际入口是 `python -m dho_capture`，且 `serial-sync verify` 已被证据链校验占用。新子命令改名为 `consistency` |
+| 9 | 采集步骤没写必须用 RAW 模式 | 屏幕模式（NORMal）最多 1000 点，是抽稀过的数据，不能用于解码。已把"先 `:STOP` 再读 RAW"写成硬性前置条件 |
+| 10 | 采样率要求写 "≥10×波特率" | 与现有 `uart_replay.sample_rate_ok()` 的 16 倍门槛不一致，统一为 16 倍 |
+| 11 | 判定只有 EXACT/PADDED/VALUE_EQUAL/MISMATCH 四类，没有"无法判定" | 四类不足以覆盖丢字节、多字节、解码失败、对齐失败。改为"结论 + 差异类型"两层，见 §6.5 |
+| 12 | JSON 示例里写了 `0x48` 这种非法 JSON | 改为十进制 |
+| 13 | 各阶段标注了"1~2 天"工期 | 已删除 |
+| 14 | 把 BusLens 称为"唯一"内建往返比对的项目 | 结论只来自一轮检索，改为"本轮调研中发现的唯一一个" |
+| 15 | 没有讨论"A1 从哪里来"对比对结论的影响，也没有讨论不一致时如何归因 | 新增 §1.3 |
+| 16 | 项目清单遗漏 DSView、ngscopeclient/scopehal、`staxs78/uart-decode` 等相关项目 | 已用 GitHub 搜索接口补查并列入 §2.2 |
 
 ---
 
@@ -11,418 +34,452 @@
 ### 1.1 场景数据流
 
 ```text
-                       链路（电缆/PCB/连接器/电平转换）
-  ┌──────────┐         ┌──────────────────────────────┐         ┌────────────┐
-  │ 发送方 A  │  A1 ───▶│  传输通道（可能引入误码/畸变）  │───▶ B1 ─▶│  示波器    │
-  │ (固件/   │         └──────────────────────────────┘         │ 采样存储   │
-  │  信号源) │                                                  └─────┬──────┘
-  └────┬─────┘                                                        │
-       │                                                    导出 CSV/二进制
-       │ A1 (Golden，已知发送字节序列，由固件/日志提供)                  │
-       │                                                              ▼
-       │                                                     ┌────────────────┐
-       │                                                     │ 解码器 (Decoder) │
-       │                                                     │ B1 → A11       │
-       │                                                     └───────┬────────┘
-       │                                                             │ A11
-       └──────────────────────┬──────────────────────────────────────┘
-                              ▼
-                    ┌──────────────────────┐
-                    │ 对齐 + 比对 + 判定     │
-                    │ A1 == A11 ?          │
-                    │ 误码定位 / 通过率统计  │
-                    └──────────────────────┘
+ 发送方 A ──A1──▶ 链路 ──▶ 探测点 ──▶ 示波器采样 B1 ──▶ 解码 ──▶ A11
+    │                                                       (引擎 S / R / G)
+    │                                                             │
+    └──────────────── A1（Golden，已知发送字节） ─────────┐         ▼
+                                                          └──▶ 对齐 ──▶ 逐字节比对 ──▶ 结论 + 差异定位
 ```
 
 ### 1.2 关键名词
 
 | 符号 | 含义 | 来源 |
 |---|---|---|
-| A1 | 发送方实际发出的原始字节序列（Golden Reference） | 固件日志、上位机记录、或可控信号源 |
-| B1 | 示波器采集到的模拟/数字采样序列 | 示波器 `:WAVeform:DATA?` 导出 |
-| A11 | 对 B1 进行协议解码后还原的字节序列 | 解码器输出 |
-| 比对 | 在**对齐**之后判断 A1 与 A11 是否逐字节一致，并定位差异 | 比对层 |
+| A1 | 发送方实际发出的字节序列（基准数据，Golden） | 测试向量文件、固件发送记录或串口接收记录，见 §1.3 |
+| B1 | 示波器采集到的采样序列 | `:WAVeform:DATA?`，RAW 模式导出 |
+| A11 | 对 B1 解码得到的字节序列 | 解码引擎输出 |
+| 对齐 | 找到 A1 在 A11 中的起始位置 | §6.4 |
+| 比对 | 对齐之后逐字节比较，并给出差异位置和类型 | §6.5 |
 
-### 1.3 本方案要解决的核心问题
+### 1.3 A1 的来源决定"比对通过"能证明什么
 
-1. **采得到**：把示波器采样数据可靠导出为解码器可消费的格式（CSV / VCD / 二进制）。
-2. **解得出**：从采样波形还原协议字节（UART / I2C / SPI / CAN 等）。
-3. **对得上**：A1 与 A11 的**时间/起始帧对齐**——这是最容易出错、也最容易被忽略的一步。
-4. **判得准**：区分"完全一致 / 填充差异 / 值等价 / 真误码"，并给出可复现的报告。
+这一步决定结论的可信度，实施前必须先确定。
 
-### 1.4 与现有 `plan.md` 的关系
+| A1 的来源 | 比对一致能说明什么 | 局限 |
+|---|---|---|
+| 固件发送缓冲区的原始字节 | 从发送引脚到探测点的链路传输与解码均无差错 | 需要被测固件配合导出发送内容 |
+| PC 串口在同一根线上收到的数据 | 示波器解码结果与串口接收结果一致 | A1 本身也是一次接收解码的结果，两者同时出错时会漏检 |
+| 预先约定的测试向量（推荐用于回归测试） | 链路与解码在测试条件下无差错 | 只覆盖向量包含的字节模式，不等于业务数据无误 |
 
-`plan.md` 已完成采集链路（阶段 1~8）、HTTP 服务（阶段 9）、Web 界面（阶段 10）、串口联动（阶段 11）。
-本方案**不修改**上述能力，只做增量：
+比对不一致时，原因有三种，工具本身不能自动区分，只能给出证据：
 
-- 复用阶段 7 的 `:WAVeform:DATA?` + preamble 换算导出 CSV。
-- 新增解码模块、比对模块、Golden 数据管理、报告输出。
-- 可选：复用阶段 9 的 HTTP Server 暴露"解码比对"接口。
+1. 发送端实际发出的内容与 A1 不同（固件问题）。
+2. 链路造成了误码（信号完整性问题）。
+3. 解码出错（阈值、波特率、采样率设置不当）。
+
+区分办法是让两个相互独立的解码引擎同时解码 B1（§3.2）：两者结果不同，优先怀疑解码设置；两者一致而不等于 A1，则在报告里附上差异位置附近的原始波形，供人工判断是 1 还是 2。
+
+### 1.4 与现有工程的关系
+
+本方案只做增量，不改动现有功能。工程中可以直接复用的部分：
+
+| 现有模块 | 已具备的能力 | 本方案如何使用 |
+|---|---|---|
+| `waveform.py` | `read_waveform()` 读取 `:WAVeform:DATA?`，解析前导码，换算电压与时间；支持 CHANnel1~4 和 D0~D15；`write_waveform()`/`read_waveform_file()` 导出与回读 | 直接用，不修改 |
+| `uart_replay.py` | `decode_uart_stream()` 按 8N1 解码 UART；`sample_rate_ok()` 校验采样率不低于 16 倍波特率 | 作为解码引擎 R，按 §4.2 扩展 |
+| `bus_decode.py` | `configure_rs232()` 配置示波器内置 RS232 解码；`query_bus_table()` 读取 `:BUS<n>:DATA?` 事件表 | 作为解码引擎 S，按 §4.2 扩展 |
+| `trigger.py` | 触发配置、单次采集、运行与停止 | 用于同步头触发和采集冻结 |
+| `server.py` | 本地 HTTP 服务和内嵌网页控制台（标准库实现） | 可选：增加一致性验证面板和接口 |
+| `evidence.py`、`report.py` | 证据链哈希、离线 HTML 报告 | 可选：把验证结果纳入证据链 |
+
+需要注意：现有 `cross_check_three_way()` 比对的是文本流，并且会忽略空白字符和不可打印字符，因此发现不了回车换行错误或非 ASCII 字节错误。本方案的比对是逐字节严格比较，不复用该函数的归一化逻辑。
 
 ---
 
 ## 2. GitHub 开源项目调研结果
 
-### 2.1 调研结论速览
+### 2.1 结论
 
-- **同时满足"离线解码"和"与原始数据比对"的现成项目很少**。绝大多数工具只做到"CSV → 解码结果"，比对由使用者自己写脚本完成。
-- **唯一把"生成波形 → 解码 → 与原始数据比对"做成内建闭环**的是 **BusLens**（个人新项目，0 star，适合当框架参考）。
-- **行业事实标准**是 **sigrok 生态**（`libsigrokdecode` / `sigrok-cli` / `PulseView`），220+ 解码器、活跃社区，主流协议首选，但比对逻辑需自写。
-- **最贴合"示波器离线解码库 + 编解码往返"**的是 **Ripyl**（71 star，LGPL-3.0），自带协议仿真(编码)能力和自动波特率/电平分析，但已停更多年。
-- **协议覆盖最广、输入格式最贴合本方案 CSV**的是 **WaveLogic MSO**（MIT，Streamlit），但大量协议仅合成/参考向量验证，硬件验证不足。
+1. 本轮调研没有发现能够直接完成"采样数据解码，再与原始发送数据逐字节比对"的开源项目。现有项目都只做到"波形文件 → 解码结果"，比对部分需要自己编写。
+2. sigrok 是解码器数量最多、使用最广的方案，但它是独立安装的桌面软件，与本项目"零依赖"的方向不一致，适合作为可选的外部引擎。
+3. 本机示波器自带硬件解码器，工程里也已经有自研的 UART 解码器，这两者组合即可完成 UART 的完整验证，不必依赖外部项目。
+4. 多数个人维护的小项目（星标个位数、创建时间很近）只适合参考写法，不适合作为依赖。
 
 ### 2.2 项目清单
 
-| 项目 | 仓库 | 语言 / 许可 | 协议覆盖 | 比对闭环 | 贴合度 |
-|---|---|---|---|---|---|
-| **sigrok-cli / libsigrokdecode** | `sigrokproject/sigrok-cli`、`sigrokproject/libsigrokdecode` | C + Python / GPL-3.0 | 220+，最全 | 无（输出 JSON 自写 diff） | ★★★★★ 主力解码引擎 |
-| **PulseView** | `sigrokproject/pulseview` | C++ / GPL-3.0，约 823 star | 复用 sigrok 解码器 | 无（GUI） | ★★★☆ 可视化验证 |
-| **PXView / DSView** | `PXLogic/PXView` | C++/Qt / GPL-3.0，约 153 star | 220+，含 MCP/HTTP API | 无 | ★★★☆ 带 headless/API |
-| **Ripyl** | `kevinpt/ripyl` | Python / LGPL-3.0，71 star | CAN/I2C/SPI/UART/USB2/LIN/ISO9141/PS2/红外 | 编解码互为参照，可做往返 | ★★★★ 自定义协议/自测 |
-| **BusLens** | `18971181532/buslens` | 纯 Python 标准库 / MIT，0 star | I2C/SPI/UART(自动波特率)/PWM/WS2812 | **内建 30+ 往返比对测试** | ★★★★ 框架参考 |
-| **WaveLogic MSO** | `KSHNKMRJHA/wavelogic-mso` | Python/Streamlit / MIT | UART/SPI/I2C/CAN/CAN-FD/LIN/1-Wire/Modbus/Manchester/USB2/USB3 等 | 无（可视化看差异） | ★★★★ CSV 格式吻合 |
-| **onewirebusByteDecoder** | `camrtn/onewirebusByteDecoder` | C++ / 未标注 | 1-Wire | 无 | ★★ 最小可复现样例 |
-| **Silvair UART Decoder** | `SilvairGit/silvair-uart-decoder` | Python / 未标注 | UART + CRC 校验 | 部分（CRC 自检） | ★★☆ 带校验思路 |
-| **WaveRegression** | `Barry-Song6/...`（掘金介绍） | Windows 桌面 / 离线 | 波形级 diff（重采样+时间对齐+RMSE） | **波形级比对**（非字节级） | ★★★ 物理层比对 |
-| **EA-SKILL scope** | `jzl-maker/EA-SKILL` | Python / pyvisa | SCPI 抓取 + TMC 解析 + numpy 分析 | 无 | ★★★ 采集侧参考 |
-| **PyScopeRead** | `panda-alt/PyScopeRead` | Python / pyvisa | 优利德示波器批量采集 | 无 | ★★ 采集侧参考 |
-| **Hantek Oscilloscope** | `adapt-to-it/hantek-oscilloscope` | Rust / Apache-2.0 | UART(自动波特率)/I2C/CAN/1-Wire/PWM/IR | 无 | ★★ 硬件直采参考 |
+星标数、最近推送日期和许可证均取自 GitHub API（2026-12-09 查询）。"用途"一栏是本项目对它的定位。
 
-### 2.3 重点候选详评
-
-#### 候选 1：sigrok 生态（推荐主力）
-
-成熟、活跃、解码器最多。可直接对示波器导出的 CSV 离线解码，无需 `.sr` 会话文件：
-
-```bash
-# 对 Rigol DS1000Z 导出的 CSV 直接解码（官方文档示例）
-sigrok-cli -I csv:samplerate=1000000 -i i2cdata.csv -P i2c > i2cdata.txt
-
-# 通道映射 + 结构化输出（便于程序比对）
-sigrok-cli -i capture.sr -P spi:clk=s0:mosi=s1:miso=s2:cs=s3 -O json -o spi_out.json
-
-# 链式解码（SPI → Modbus RTU）
-sigrok-cli -i capture.sr -P spi:clk=s0:mosi=s1:miso=s2:cs=s3,modbus -O json
-```
-
-- 解码结果是纯文本/JSON，天然适合接 Python 做逐字节 diff。
-- 解码器是 Python 3 编写，可自行扩展自定义协议。
-- **坑**：sigrok 的解码作用于**逻辑信号**，模拟采样需先做阈值/电平转换（见 6.2）。
-
-#### 候选 2：Ripyl（编解码往返 + 参数自分析）
-
-专为"示波器/逻辑分析仪采集的串行数据离线解码"而生，且**同时提供协议仿真（编码）能力**：
-
-```python
-import ripyl
-import ripyl.protocol.uart as uart
-
-raw_samples, sample_period = read_samples_from_your_oscilloscope()
-txd = ripyl.streaming.samples_to_sample_stream(raw_samples, sample_period)
-records = list(uart.uart_decode(txd, bits=8, parity='even', stop_bits=1))
-```
-
-- 特色：自动参数分析（逻辑电平、波特率）、协议分层、注释绘图。
-- **坑**：2015 年前后停更，Python 2/3 过渡期代码，依赖旧版 SciPy/Numpy，需自行打补丁并在新 Python 上验证。
-
-#### 候选 3：BusLens（闭环比对框架参考）
-
-MIT、纯标准库零依赖，README 明确：45 个单元测试中 30+ 是"生成波形 → 解码 → 比对原始数据"的往返测试。
-
-```bash
-python run.py decode --csv samples.csv --protocol uart --baud 115200 --json
-python run.py simulate --plan examples/i2c_eeprom_plan.json --device eeprom --clock 400000 --out cap.vcd
-```
-
-- 亮点：虚拟从机按电气语义生成波形（开漏线与、ACK 由从机决定），生成 `[0x10, 0xAA, 0xBB]` 后解码必须还原同一串字节——**这正是本方案 A1↔A11 的范式**。
-- 亮点：`quality_score()` 把帧错误、NACK、建立时间余量折算成 0–100，可作为"链路健康度"指标。
-- **坑**：0 star、2 次提交、协议面窄（无 CAN/LIN），不宜直接依赖，适合借鉴架构与判定粒度。
-
-#### 候选 4：WaveLogic MSO（CSV 格式与可视化）
-
-浏览器内运行的 CSV 示波器，输入格式与本方案阶段 7 导出几乎一致：
-
-```text
-Time(s),CH1,CH2
-0.000000,3.3,1.20
-0.000001,3.3,1.21
-```
-
-- 协议覆盖极广（含 CAN FD、LIN、Modbus、1-Wire、Manchester、USB2/USB3）。
-- 能自动处理重复/非单调时间戳（逻辑分析仪常见），带 Schmitt 滞回逻辑提取。
-- **坑**：大量协议为合成/参考向量验证，未做真实硬件验证；不适合作为唯一正确性依据。
-
-### 2.4 为什么不直接用某一个
-
-| 需求 | 单一项目能否满足 | 说明 |
-|---|---|---|
-| 解码主流协议 | sigrok 可以 | 但需自己接采集和比对 |
-| 编解码往返自测 | Ripyl / BusLens 可以 | 但协议面窄或停更 |
-| 与 A1 比对 | **没有一个开箱即用** | 必须自己写对齐 + 比对层 |
-| 波形级物理比对 | WaveRegression 可以 | 与字节级比对互补，非替代 |
-
-**结论：采用"采集（已有）+ 成熟解码引擎 + 自写比对层"的组合路线，而非押注单一项目。**
-
----
-
-## 3. 技术路线选型
-
-### 3.1 三种路线对比
-
-| 路线 | 做法 | 优点 | 缺点 | 适用 |
+| 项目 | 星标 / 最近推送 | 语言 / 许可证 | 能力 | 在本方案中的用途 |
 |---|---|---|---|---|
-| **路线 1（推荐）** | DHO924S 导出 CSV → `sigrok-cli -O json` 解码 → 自写 Python 比对层 | 解码器成熟、协议多、结果机器可读、易进 CI | 需安装 sigrok；逻辑信号需阈值转换 | 主流协议、要长期维护 |
-| 路线 2 | Ripyl / BusLens 作为库内嵌解码 + 自写比对 | 编解码一体、可做自测、纯 Python 易集成 | 停更/新项目、协议有限 | 自定义协议、需要往返自测 |
-| 路线 3 | WaveLogic MSO 导入 CSV 可视化 + 人工/半自动比对 | 协议最广、可视化好、零安装 | 硬件验证不足、不易脚本化 | 探索性调试、协议探查 |
+| sigrokproject/libsigrokdecode | 151 / 2024-10（只读镜像） | C、Python / GPL-3.0 | 131 个协议解码器 | 可选外部解码引擎 |
+| sigrokproject/sigrok-cli | 99 / 2024-10（只读镜像） | C / GPL-3.0 | 命令行离线解码 | 同上，通过子进程调用 |
+| sigrokproject/pulseview | 833 / 2025-11 | C++ / GPL-3.0 | 图形界面 | 人工核对解码结果 |
+| DreamSourceLab/DSView | 1458 / 2024-11 | C++ / GPL-3.0 | 基于 sigrok 的图形界面 | 同上 |
+| PXLogic/PXView | 161 / 2026-12 | C++ / GPL-3.0 | 基于 sigrok，带无界面模式和 HTTP 接口 | 参考 |
+| ngscopeclient/scopehal | 291 / 2026-11 | C++ / BSD-3-Clause | 仪器抽象库和协议解码 | 参考；是否支持 DHO900 未核实 |
+| kevinpt/ripyl | 71 / 2019-02 | Python / LGPL-3.0 | 示波器波形离线解码，带协议仿真和波特率自动分析 | 自研解码器的写法参考 |
+| 18971181532/buslens | 0 / 2026-10 | Python / MIT | I2C、SPI、UART 解码；编码器与解码器互相校验 | 对齐和判定思路的参考 |
+| KSHNKMRJHA/wavelogic-mso | 0 / 2026-09 | Python / MIT | 浏览器中的 CSV 示波器，协议数量多 | 人工查看；自述多数协议未经真实硬件验证 |
+| staxs78/uart-decode | 0 / 2026-10 | Python / MIT | 零依赖 UART 解码，自动恢复波特率 | 参考 |
+| aleksat90/oscilloscope_signal_decoder | 3 / 2017-11 | Python / LGPL-3.0 | 从示波器信号解码 UART、LIN | 参考 |
+| SilvairGit/silvair-uart-decoder | 2 / 2024-06 | Python / MIT | UART 解码，带 CRC 校验 | 参考 |
+| camrtn/onewirebusByteDecoder | 0 / 2025-04 | C++ / 无许可证声明 | 解码示波器 CSV 中的 1-Wire 字节 | 最小示例 |
+| adapt-to-it/hantek-oscilloscope | 4 / 2026-12 | Rust / Apache-2.0 | USB 示波器软件，含协议解码 | 参考 |
+| panda-alt/PyScopeRead | 0 / 2024-10 | Python / MIT | 示波器批量采集 | 采集部分参考 |
+| jzl-maker/EA-SKILL（scope 命令） | 15 / 2026-10 | Python / MIT | SCPI 抓取波形并做采样域分析 | 采集部分参考 |
+| MasterJubei/pydho800 | 14 / 2024-05 | Python / BSD-3-Clause | Rigol DHO800 的 Python 接口 | 采集部分参考 |
+| mriscoc/Sparrow-Extended-UI-for-RIGOL-DHO800_DHO900 | 183 / 2026-10 | C / GPL-3.0 | 运行在 DHO800/900 本机上的界面 | 不直接相关，仅作了解 |
 
-### 3.2 推荐组合
+说明：
 
-1. **主路线**：路线 1。`sigrok-cli` 负责主流协议解码（UART/I2C/SPI/CAN），输出 JSON。
-2. **补充**：路线 2 的 `BusLens` 作为**对齐与判定粒度的设计参考**，其 `quality_score` 思路用于链路健康度。
-3. **扩展**：遇到冷门/自定义协议时，用 `Ripyl` 的解码器写法或 `sigrokdecode` 自定义 PD 扩展。
-4. **调试**：路线 3 用于人工核对解码结果是否正确。
-5. **物理层**：若还需要"波形形状是否一致"（过冲、边沿、噪声），接 `WaveRegression` 思路做波形 diff。
+- sigrokproject 在 GitHub 上的仓库是只读镜像，"最近推送"日期不代表实际开发活跃度。
+- 检索摘要中提到的 WaveRegression（比较两段示波器 CSV 波形是否一致的 Windows 桌面工具），没有查到确切的仓库地址，本方案不引用它。如果需要"波形级"比较，可以在工程内自写。
 
-### 3.3 依赖清单
+### 2.3 重点项目说明
 
-```text
-# 已有（plan.md）
-pyvisa / pyvisa-py、numpy、pyserial
+**sigrok 生态**
 
-# 新增
-sigrok-cli + libsigrokdecode      # 主力解码引擎（系统包，非 pip）
-ripyl                              # 可选，自定义协议/往返自测
-scipy                              # Ripyl 依赖
+- libsigrokdecode 的解码器是 Python 编写，覆盖 UART、I2C、SPI、CAN、LIN、1-Wire、Modbus 等常见总线。
+- libsigrok 的设备驱动不支持 DHO800/900，所以只能把示波器导出的数据转成文件后交给 `sigrok-cli` 离线解码，不能让 sigrok 直接控制本机示波器。
+- 许可证是 GPL-3.0。通过子进程调用 `sigrok-cli` 不影响本工程的许可证；如果把解码器源码复制进工程，整个工程都需要按 GPL 发布。本工程目前还没有声明许可证，复制任何第三方代码之前应先确定许可证。
+
+**Ripyl**
+
+- 专门用于解码示波器和逻辑分析仪采集的串行数据，支持 UART、I2C、SPI、CAN、LIN、USB 2.0 等。
+- 自带协议仿真功能，可以用"编码生成波形，再解码回来"的方式验证解码器本身。
+- 最后一次推送是 2019 年 2 月，在新版 Python 上能否直接运行没有验证过。
+
+**BusLens**
+
+- 本轮调研中发现的唯一一个把"生成波形 → 解码 → 与原始数据比对"做成内置测试的项目。
+- 支持的协议只有 I2C、SPI、UART、PWM、WS2812，仓库创建于 2026 年 10 月，只有一个作者。
+
+### 2.4 sigrok-cli 的 CSV 输入规则（依据 libsigrok 源码 `src/input/csv.c`）
+
+| 选项 | 含义 | 本方案的使用方式 |
+|---|---|---|
+| `column_formats` | 各列的数据格式，`t` 为时间戳，`l` 为单比特逻辑 | `t,l`：第一列时间，第二列逻辑值 |
+| `header` | 是否把第一行当作通道名，默认关闭 | 打开，表头写通道名 |
+| `samplerate` | 采样率（Hz）；用户指定的值优先于从时间戳推算的值 | 显式指定为 `:ACQuire:SRATe?` 读到的值 |
+| `comment_leader` | 注释行的起始字符，默认为分号 | 本工程波形 CSV 的注释以 `#` 开头，导出逻辑 CSV 时不写注释 |
+| `start_line` | 从第几行开始处理 | 不需要 |
+
+UART 解码器的选项名（依据 `decoders/uart/pd.py`）：`tx`、`rx`、`baudrate`、`data_bits`、`parity`、`stop_bits`、`bit_order`、`format`、`invert_tx`、`invert_rx`、`sample_point`。
+
+调用示意（选项名和输出模块已对照源码；注解文本的具体排版需在本机安装后确认）：
+
+```bash
+sigrok-cli -I csv:column_formats=t,l:header=1:samplerate=1843200 \
+  -i logic.csv -P uart:tx=TX:baudrate=115200:format=hex
 ```
+
+输出格式可选 `bits`、`hex`、`ascii`、`csv`、`vcd` 等，没有 JSON 输出。程序比对时解析默认的注解文本，或者使用 `-O csv`。
 
 ---
 
-## 4. 系统架构
+## 3. 技术路线
 
-### 4.1 组件划分
+### 3.1 解码引擎对比
 
-```text
-src/dho_capture/
-  decode/                       # 新增：解码与比对子系统
-    __init__.py
-    golden.py                   # Golden 数据(A1)加载与管理
-    capture.py                  # 复用 waveform.py，采样数据 → 归一化 CSV
-    logic.py                    # 模拟采样 → 逻辑电平判决（阈值/滞回）
-    decoder.py                  # 解码器统一接口 + sigrok-cli 后端
-    decode_sigrok.py            # sigrok-cli 调用与 JSON 解析
-    decode_ripyl.py             # 可选：Ripyl 后端
-    align.py                    # A1 与 A11 的起始帧/时间对齐
-    compare.py                  # 逐字节比对 + 判定粒度分类
-    report.py                   # 结果 JSON + HTML 报告
-    cli.py                      # dho-capture verify 子命令
-```
+| 引擎 | 实现方式 | 优点 | 局限 |
+|---|---|---|---|
+| S：示波器内置解码 | `:BUS<n>:MODE` 配置，`:BUS<n>:DATA?` 读取事件表 | 硬件解码，不依赖 PC 端软件；`bus_decode.py` 已支持 RS232 | 解码参数由示波器固件决定；事件表覆盖的时间范围是否等于整个存储深度尚未实测 |
+| R：工程内自研解码 | `uart_replay.py` 从原始采样逐位还原 | 零依赖，算法透明，可输出每一位的时间位置 | 目前只支持 8 数据位、无校验位；需要先扩展 |
+| G：sigrok-cli | 导出逻辑 CSV，子进程调用 | 协议最多 | 需要单独安装；增加一个外部依赖 |
 
-### 4.2 数据契约（中间格式）
+### 3.2 推荐做法
 
-统一中间格式是整个闭环的关键，建议用带时间戳的 JSON：
+1. UART 以引擎 S 和引擎 R 同时解码，两者结果一致才给出结论；不一致时结论为"无法判定"，并提示检查解码设置（依据见 §1.3）。
+2. 默认不依赖 sigrok-cli。需要解码自研解码器尚未支持的协议时，再把引擎 G 作为可选项接入。
+3. I2C、SPI、CAN、LIN 优先使用引擎 S，因为示波器固件已经支持；自研解码器按需逐个补充。
+4. PulseView、DSView、WaveLogic MSO 只在人工核对时使用，不进入自动化流程。
+
+### 3.3 依赖
+
+- 默认路径不新增任何依赖，继续使用 Python 标准库。
+- 引擎 G 需要本机安装 sigrok-cli（随 PulseView 安装包分发），属于可选依赖。
+
+---
+
+## 4. 系统设计
+
+### 4.1 模块划分
+
+源码目录 `src/dho_capture/` 保持现有的平铺结构，不新建子包。
+
+| 模块 | 状态 | 职责 |
+|---|---|---|
+| `logic.py` | 新增 | 电压采样转逻辑位：自动计算阈值、滞回、极性处理；导出逻辑 CSV |
+| `golden.py` | 新增 | 加载 A1：十六进制文本、二进制文件、带种子的测试向量生成 |
+| `consistency.py` | 新增 | 对齐、逐字节比对、差异分类、给出结论 |
+| `consistency_report.py` | 新增 | 输出结果 JSON 和离线 HTML 报告 |
+| `uart_replay.py` | 扩展 | 增加校验位、帧错误和校验错误事件、每个字节的时间范围 |
+| `bus_decode.py` | 扩展 | 增加解析 IIC、SPI 事件表（按需） |
+| `cli.py` | 扩展 | 新增 `consistency run` 和 `consistency report` 子命令 |
+| `server.py` | 可选扩展 | 新增一致性验证接口和网页面板 |
+
+### 4.2 对现有解码器的扩展
+
+`uart_replay.py` 现状与本方案的需要之间有三处差距：
+
+1. 不支持校验位，只按 8 数据位、1 停止位解码。
+2. 停止位为低的字节会被直接丢弃，不留记录。链路上的一个坏字节在结果里表现为"少了一个字节"，无法与"线上根本没发这个字节"区分。
+3. 只输出字节值和起始时间，没有每个数据位的时间位置，无法把差异定位到具体的位。
+
+扩展时保留 `decode_uart_stream()` 和 `cross_check_three_way()` 的现有签名和行为，新增参数使用默认值，保证 `plan2` 的调用方和现有测试不受影响。
+
+### 4.3 数据约定
+
+A1、A11 以及比对结果统一使用下面的结构（JSON 示例，数值为十进制）：
 
 ```json
 {
   "protocol": "uart",
-  "params": {"baud": 115200, "bits": 8, "parity": "none", "stop": 1},
-  "frames": [
-    {"index": 0, "t_start": 0.000123, "t_end": 0.000220, "data": [0x48, 0x65, 0x6C, 0x6C, 0x6F]},
-    {"index": 1, "t_start": 0.000310, "t_end": 0.000407, "data": [0x0D, 0x0A]}
+  "params": {"baudrate": 115200, "data_bits": 8, "parity": "none", "stop_bits": 1},
+  "bytes": [
+    {"index": 0, "value": 72, "t_start_s": 0.000123, "t_end_s": 0.000210, "status": "ok"},
+    {"index": 1, "value": 101, "t_start_s": 0.000211, "t_end_s": 0.000298, "status": "ok"}
   ]
 }
 ```
 
-Golden（A1）与解码结果（A11）都归一化成这个结构，比对层只处理这一种格式。
-
-### 4.3 统一解码器接口
-
-```python
-class Decoder(Protocol):
-    def decode(self, samples: Samples, params: dict) -> DecodeResult:
-        """输入归一化采样，输出统一 DecodeResult（上面的 JSON 结构）"""
-        ...
-```
+`status` 取值：`ok`（正常）、`framing_error`（停止位不是高电平）、`parity_error`（校验位不对）。出错字节的 `value` 仍然记录线上实际的电平组合，比对时按差异处理。
 
 ---
 
-## 5. 分阶段实施步骤
+## 5. 实施步骤
 
-### 阶段 A：打通采集 → 解码最小链路（1~2 天）
+### 步骤 1：采集固化
 
-1. 复用 `plan.md` 阶段 7，导出 CH1/CH2 波形为 CSV（`index,time_s,raw,voltage_v`）。
-2. 编写 `logic.py`：把模拟电压按阈值转成 0/1，输出 `t,ch1,ch2,...` 逻辑 CSV。
-3. 调通 `sigrok-cli -I csv:samplerate=<实际采样率> -i logic.csv -P uart -O json`。
-4. **完成标准**：一段已知 UART 波形能被解码出正确字节。
+1. 配置触发源、时基和存储深度，使单次采集能覆盖一段完整的数据帧。
+2. 用同步头触发（RS232 触发，条件 `DATA`，数据值取同步头的第一个字节），执行单次采集。
+3. 等待采集完成后发送 `:STOP`，把波形冻结在存储器中。
+4. 读取 `:ACQuire:SRATe?`、`:ACQuire:MDEPth?`、`:ACQuire:TYPE?`，并做前置检查：
+   - 采样率不低于 16 倍波特率；
+   - 采集类型为 NORMal（平均值模式和峰值模式会改变采样点，不适合解码）；
+   - 实际读到的点数与存储深度一致。
+5. 用 `read_waveform()` 以 RAW、WORD 格式读取被测通道。
+6. 全部读取完成后恢复 `:RUN`。
+7. `logic.py` 把电压序列转成逻辑位，并记录采用的阈值和滞回参数。
 
-### 阶段 B：Golden 数据管理与对齐（1~2 天）
+完成标准：一段已知的 115200 波特 UART 信号，导出的原始波形和逻辑 CSV 可以重复得到相同结果。
 
-1. `golden.py` 支持三种 A1 来源：
-   - 直接字节序列（配置文件里写 hex）；
-   - 固件日志文件解析；
-   - 由信号源发送脚本同步记录。
-2. `align.py` 实现起始帧对齐：
-   - 方案一：测试向量包含**固定同步头**（如 `0xAA 0x55`），在 A11 中搜索同步头定位起点；
-   - 方案二：使用**周期性计数测试向量**（0x00~0xFF 循环），利用周期性对齐；
-   - 方案三：无同步头时，用最长公共子串 / 滑动窗口相关估计偏移。
-3. **完成标准**：A11 相对 A1 的偏移能被自动求出，偏移错误时能明确报错而非静默误判。
+### 步骤 2：双引擎解码
 
-### 阶段 C：比对与判定（1~2 天）
+1. 按 §4.2 扩展 `uart_replay.py`。
+2. 采集前调用 `configure_rs232()` 配置示波器内置解码，采集后调用 `query_bus_table()` 取得事件表。
+3. 两个引擎的结果都转换成 §4.3 的结构。
+4. 两个引擎逐字节比较，一致则合并为 A11；不一致则记录分歧位置。
 
-1. `compare.py` 逐字节比对，输出四类判定（借鉴 `open-ships/n2k` 的 roundtrip 分类）：
-   - `EXACT`：完全一致；
-   - `PADDED`：仅帧间空闲/padding 差异；
-   - `VALUE_EQUAL`：值等价（如大小端、符号位表示差异）；
-   - `MISMATCH`：真误码。
-2. 统计通过率、误码率（BER）、首个差异位置。
-3. **完成标准**：人为注入 1 个比特翻转，能准确定位到帧索引和字节位置。
+完成标准：对同一段波形，两个引擎的输出一致；人为改动阈值使其中一个引擎出错时，系统能报告"引擎结果不一致"。
 
-### 阶段 D：报告与 CLI（1 天）
+### 步骤 3：基准数据、对齐与比对
 
-1. `report.py` 输出 `verify_result.json` + `verify_report.html`。
-2. 新增 CLI：`dho-capture verify --protocol uart --baud 115200 --golden a1.txt --waveform ch1.csv`。
-3. **完成标准**：一条命令完成解码比对，输出 PASS/FAIL 和可审计报告。
+1. `golden.py` 支持三种 A1 来源（§1.3）。
+2. `consistency.py` 在 A11 中查找同步头，确定 A1 的起始位置（§6.4）。
+3. 从该位置开始逐字节比对，记录差异（§6.5）。
+4. 给出总结论。
 
-### 阶段 E：多协议扩展（按需）
+完成标准：A11 的开头比 A1 多出若干字节时，仍能正确对齐；在 A11 中人为改掉一个字节，能定位到该字节及其对应的位。
 
-1. I2C：通道映射 `scl/sda`，处理 START/STOP、ACK/NACK、寄存器视图。
-2. SPI：四线映射 `clk/mosi/miso/cs`，处理 CPOL/CPHA 四种模式、CS 分帧。
-3. CAN：位定时、仲裁、CRC、错误帧。
-4. 自定义协议：用 `Ripyl` 或 `sigrokdecode` PD 扩展。
+### 步骤 4：报告与命令行
 
-### 阶段 F：集成与自动化（可选）
+1. 新增子命令：
 
-1. 复用 `plan.md` 阶段 9 的 HTTP Server，暴露 `POST /api/v1/verify`。
-2. 接入 CI：批量回归测试，输出趋势（通过率、质量分）。
-3. 接入 `WaveRegression` 思路做物理层波形比对。
+```bash
+python -m dho_capture consistency run --protocol uart --channel CHANnel3 --baudrate 115200 --golden a1.hex
+python -m dho_capture consistency report
+```
+
+2. `consistency run` 依次执行采集、解码、比对，结果写入 `captures/consistency/<会话>/`。
+3. `consistency_report.py` 生成 `result.json` 和 `report.html`。
+
+完成标准：一条命令完成整个流程并给出结论；离线打开 `report.html` 能看到结论、差异列表和差异位置附近的波形。
+
+### 步骤 5：sigrok-cli 外部引擎（可选）
+
+1. 导出逻辑 CSV（带表头）。
+2. 通过子进程调用 `sigrok-cli`，解析输出。
+3. 作为第三个引擎参与比对。
+
+### 步骤 6：多协议（按需）
+
+1. I2C、SPI：使用引擎 S，扩展 `bus_decode.py` 解析对应事件表。
+2. CAN、LIN：使用引擎 S。LIN 解码仅 DHO900 系列支持。
+3. 需要逐位定位的协议，再补充自研解码器。
+
+### 步骤 7：网页接口与证据链（可选）
+
+1. `server.py` 新增 `POST /api/v1/consistency/run`、`GET /api/v1/consistency/result`。
+2. 把 A1 文件的哈希、波形文件哈希和比对结果写入现有证据链。
 
 ---
 
 ## 6. 关键实现细节
 
-### 6.1 采样数据获取与预处理
+### 6.1 采集
 
-- 采样率要求：**≥ 信号波特率的 10 倍**（用于可靠判决边沿和中心采样）。DHO924S 最高 1.25 GSa/s，对 UART/I2C/SPI 远够用。
-- 存储深度要覆盖完整一帧或多帧；必要时用示波器内部波形录制（plan.md 阶段 6）抓多帧。
-- 导出优先 `WORD` 格式保留 12-bit 精度（plan.md 阶段 7）。
+**必须使用 RAW 模式。** 屏幕模式最多返回 1000 个点，是抽稀后的显示数据，用于解码会大量出错。正确顺序是：单次采集完成 → `:STOP` → `:WAVeform:MODE RAW` → 读取。
 
-### 6.2 模拟采样 → 逻辑电平（最易踩坑）
+**采样率与数据量的关系。** 每个字节占 10 位（8 数据位加起始位和停止位），按每位 16 个采样点计算：
 
-sigrok 解码的是逻辑信号，而 DHO924S 导出的是电压值，必须先判决：
+| 数据长度 | 需要的采样点数 | 115200 波特时的时长 | 921600 波特时的时长 |
+|---|---|---|---|
+| 64 字节 | 10240 | 5.6 ms | 0.69 ms |
+| 256 字节 | 40960 | 22.2 ms | 2.78 ms |
+| 1024 字节 | 163840 | 88.9 ms | 11.1 ms |
+
+示波器的实际采样率由时基和存储深度共同决定，不能想当然，必须以 `:ACQuire:SRATe?` 的返回值为准。本机在上述时基下能否达到所需的采样率，需要在设备上实测。
+
+**数字通道。** 如果信号是逻辑电平，并且配有逻辑探头，可以直接采集 D0~D15，省去阈值判决这一步。只有模拟探头时，按 §6.2 处理。
+
+**设备操作注意事项**（均来自本机实测记录）：
+
+1. 每条 SCPI 命令单独发送，不使用 `:RUN;:STOP` 这类复合命令，否则会报错并使后续应答错位。
+2. 波形数据较大时，pyvisa 的 `read_raw()` 每次最多返回 20480 字节，需要循环读取直到收满。
+3. 示波器不支持多线程并发访问，所有设备操作放在同一把锁内。
+4. `:RECord:WRECord:ENABle` 为 ON 时 `:SINGle` 无效，采集前要关闭机内录制。
+5. USB 是本机当前唯一可用的控制通道，LAN 在当前固件下不可用。
+
+### 6.2 电压采样转逻辑位
 
 ```python
-# 简单阈值
-logic = 1 if v > (v_high + v_low) / 2 else 0
-
-# 更稳健：Schmitt 滞回（WaveLogic MSO 采用）
-if v > v_th_high: state = 1
-elif v < v_th_low: state = 0
+# 阈值取高电平与低电平的中点；两个门限形成滞回，避免噪声在门限附近产生多次翻转
+threshold = (v_high + v_low) / 2
+if v > threshold + hysteresis:
+    level = 1
+elif v < threshold - hysteresis:
+    level = 0
+# 其余情况保持上一次的电平
 ```
 
-- 阈值从采样数据统计得出（取高/低电平中位数），而非硬编码。
-- 注意逻辑极性（UART 空闲为高、I2C 空闲为高、某些协议反相）。
-- 边沿抖动/毛刺需要滤波，但不要滤掉真实窄脉冲（BusLens 保留原始时间分辨率的做法值得借鉴）。
+- 高、低电平从采样数据中统计得到（例如取第 95 和第 5 百分位），不写死为 1.65 V。本机实测的 UART 信号幅度只有约 30 mV（CH3 为 -0.039 V 至 -0.0075 V），默认阈值完全不在信号范围内。
+- 极性可配置。常见 UART 空闲电平为高。
+- 滞回宽度默认取信号幅度的十分之一，并在报告中记录。
+- 不要对采样做滤波或降采样，解码直接在原始采样点上进行。
 
 ### 6.3 解码
 
-- 参数（波特率、CPOL/CPHA、位序）尽量**自动检测**（Ripyl/BusLens 都有自动波特率），检测失败时回退到配置值。
-- UART 自动波特率思路（BusLens）：脉宽聚类取候选位宽 → 在 ±5% 内搜索，用"停止位合法帧数"评分。
-- 解码结果统一转成 4.2 的中间格式。
+- 波特率默认使用配置值。自研解码器可以增加波特率自动估计：对脉宽做统计，取最短脉宽作为位宽，再用"停止位全部为高的帧数"作为评分在附近搜索。
+- 每个数据位在该位的中心位置采样。
+- 两个引擎使用相同的配置参数（波特率、数据位、校验、停止位、阈值），否则它们之间的差异没有可比性。
 
-### 6.4 对齐（最关键，决定比对是否可信）
+### 6.4 对齐
 
-A1 与 A11 只有在**相同起点**上逐字节比对才有意义。三种策略：
+A1 与 A11 必须从同一个字节开始比较，否则会整帧错位、全部报错。
 
-1. **同步头法（推荐）**：测试向量前置 `0xAA 0x55 0xAA 0x55`，在 A11 中滑动搜索该模式定位起点。
-2. **周期向量法**：A1 用 0x00~0xFF 循环，利用周期性求最小偏移（互相关）。
-3. **无头向量法**：滑动窗口计算 A1 与 A11 的最长公共子序列，估计偏移；偏移置信度低时**拒绝判定**并报告。
+1. **同步头对齐（默认）**：A1 以固定的同步头开始（例如 `AA 55 A6 5A` 四个字节），在 A11 中查找这四个字节第一次出现的位置作为起点。同步头的字节序列应当在 A1 的其余部分和空闲期间的数据中不出现。
+2. **起始位置对齐**：A1 就是从采集窗口的第一个字节开始发送的，直接从 A11 的第一个字节开始比较。这种方式要求触发点位于帧的起点，可靠性低于前一种。
+3. 同步头在 A11 中找不到，或者找到多处且各处的比对结果互相矛盾时，不做比对，结论为"无法判定"。
 
-> 反例警示：不做对齐直接 `A1 == A11` 会因为一帧偏移导致全量误报，是最常见的错误。
+### 6.5 比对与结论
 
-### 6.5 比对判定粒度
+比对从对齐位置开始，用标准库 `difflib.SequenceMatcher` 对两段字节序列做配对，然后逐对比较。
 
-不要只输出布尔值，建议分四类（借鉴 `open-ships/n2k` 与 BusLens）：
+**结论**有三种：
 
-| 判定 | 含义 | 处理 |
-|---|---|---|
-| `EXACT` | 逐字节完全一致 | PASS |
-| `PADDED` | 仅差帧间空闲/填充位 | PASS（可配置严格模式算 FAIL） |
-| `VALUE_EQUAL` | 表示形式不同但值等价 | PASS（记录说明） |
-| `MISMATCH` | 真误码 | FAIL，定位到帧/字节/比特 |
+| 结论 | 条件 |
+|---|---|
+| `PASS` | 对齐之后，A1 的每个字节在 A11 中都有对应的相同字节，并且没有多出的字节 |
+| `FAIL` | 存在差异，并且采集条件满足要求 |
+| `INCONCLUSIVE` | 采样率不足、采集被截断、同步头未找到、两个解码引擎结果不一致、A11 为空 |
 
-### 6.6 误码定位与报告
+**差异**有四种：
 
-- 报告包含：总帧数、总字节数、通过率、BER、首个/全部差异位置、每帧时间、解码参数、采样质量分。
-- 质量分（借鉴 BusLens `quality_score`）：帧错误、校验错、建立时间余量不足、抖动等折算成 0–100，作为链路健康度指标。
-- 输出机器可读 JSON + 人可读 HTML，便于进 CI 和人工审计。
+| 类型 | 含义 |
+|---|---|
+| `VALUE` | 同一位置的字节值不同 |
+| `MISSING` | A1 中有、A11 中没有的字节 |
+| `EXTRA` | A11 中有、A1 中没有的字节 |
+| `DECODE_ERROR` | 该字节在解码时报告帧错误或校验错误 |
+
+每处 `VALUE` 差异同时给出不同的位号（两个字节异或后为 1 的位）和该字节在波形上的时间范围。报告为每处差异附上前后各两个字节的原始波形片段。
+
+如果 A1 的末尾超出了采集窗口覆盖的时间范围，标记为"采集被截断"，结论为 `INCONCLUSIVE`，不作为 `FAIL`。
+
+可以配置的放宽项（默认全部关闭，开启时在报告中注明）：忽略回车换行差异、忽略帧尾填充字节。
+
+### 6.6 报告内容
+
+1. 结论，以及结论为 `INCONCLUSIVE` 时的原因。
+2. 采集参数：采样率、存储深度、采集类型、触发方式、通道、阈值、滞回。
+3. 解码参数和两个引擎是否一致。
+4. 比对统计：比较的字节数、各类型差异的数量、第一处差异的位置。
+5. 差异列表及对应的波形片段。
+6. 输入文件的 SHA-256：A1 文件、原始波形文件。
 
 ---
 
-## 7. 测试向量设计
+## 7. 测试向量
 
-为确保对齐可靠、覆盖典型误码，建议 Golden 数据采用结构化测试向量：
+用于回归测试的 A1 建议由固定的种子生成，内容可重复：
 
 ```text
-[同步头]  0xAA 0x55 0xAA 0x55          # 用于对齐
-[递增段]  0x00 0x01 0x02 ... 0xFF      # 覆盖所有位模式，便于定位偏移
-[固定段]  0x00*16, 0xFF*16, 0x55*16    # 极端占空比，考验判决门限
-[载荷段]  实际业务数据                  # 真实验证目标
-[校验段]  CRC32 / 累加和                # 完整性自检
+同步头    AA 55 A6 5A                用于对齐，后续各段中不出现这四个字节
+遍历段    00 01 02 ... FF            覆盖全部 256 种字节值
+固定段    00 连续 16 个，FF 连续 16 个，55 连续 16 个    考验阈值和位定时
+随机段    以固定种子生成的随机字节    模拟业务数据
+校验段    前面全部字节的 CRC-32       供接收端自行校验
 ```
+
+业务数据的验证直接使用固件实际发送的内容作为 A1，在数据前面加同步头即可。
 
 ---
 
-## 8. 验证与验收
+## 8. 验收标准
 
-| 序号 | 验收项 | 标准 |
+| 序号 | 验收项 | 通过条件 |
 |---|---|---|
-| 1 | UART 解码 | 115200 baud 已知波形解码出正确字节 |
-| 2 | 一致性判定 | 正常链路 A1 == A11，判为 `EXACT` |
-| 3 | 误码检测 | 人为翻转 1 bit，判为 `MISMATCH` 并定位正确 |
-| 4 | 对齐 | 起始帧偏移时能自动校正；偏移不可靠时拒绝判定 |
-| 5 | 多协议 | 至少 UART + I2C 两条链路通过 |
-| 6 | 报告 | JSON 与 HTML 报告内容一致、可审计 |
-| 7 | CLI | 一条 `dho-capture verify` 命令跑通全流程 |
-| 8 | 可复现 | 同一 CSV 重复验证结果一致 |
+| 1 | 解码正确 | 115200 波特的已知信号，自研解码器输出与发送内容一致 |
+| 2 | 双引擎一致 | 示波器内置解码与自研解码器输出一致 |
+| 3 | 一致判定 | A1 与 A11 相同时结论为 `PASS` |
+| 4 | 差异定位 | A11 中改动 1 个字节，结论为 `FAIL`，并给出正确的字节序号和位号 |
+| 5 | 丢字节 | A11 中删除 1 个字节，报告 1 处 `MISSING`，其余字节不误报 |
+| 6 | 对齐 | A11 开头多出若干无关字节时仍能正确对齐 |
+| 7 | 无法判定 | 同步头缺失、采样率不足时结论为 `INCONCLUSIVE`，不是 `FAIL` |
+| 8 | 采集模式 | 屏幕模式数据被拒绝用于解码，并给出明确提示 |
+| 9 | 命令行 | `consistency run` 一条命令完成全流程 |
+| 10 | 可重复 | 同一份波形文件重复比对，结果完全相同 |
 
 ---
 
 ## 9. 风险与对策
 
-| 风险 | 影响 | 对策 |
+| 风险 | 后果 | 对策 |
 |---|---|---|
-| 解码器与采样率不匹配 | 解码全错 | 采样率 ≥ 10× 波特率；自动检测波特率 |
-| 逻辑阈值设错 / 极性反 | 比特全反 | 从数据统计阈值；配置极性；用同步头自检 |
-| A1 与 A11 未对齐 | 全量误报 | 强制同步头；偏移置信度低时拒绝判定 |
-| sigrok-cli 安装受限 | 无法解码 | 备选 Ripyl/BusLens 纯 Python 后端 |
-| Ripyl 停更、新版 Python 不兼容 | 运行报错 | 锁定 Python 版本 / 本地 fork 打补丁 / 优先 sigrok |
-| 采样数据不覆盖完整帧 | 解码截断 | 增大存储深度；用示波器内部录制抓多帧 |
-| 判定粒度过粗（只报布尔） | 无法定位问题 | 四类判定 + 质量分 + 差异位置 |
-| 链路本身无码可比对（模拟信号） | 无法做字节比对 | 改用 WaveRegression 思路做波形级 diff |
+| 误用屏幕模式数据 | 解码大量出错 | 程序检查点数和采样率，不满足条件时拒绝解码 |
+| 阈值不在信号范围内 | 全部解码错误 | 阈值从数据统计得到；用同步头是否被正确解出作为自检 |
+| 示波器实际采样率不足 | 无法判定 | 采集后读取采样率并检查，不满足时缩短数据长度或降低波特率 |
+| 采集窗口没有覆盖整帧 | 误报为不一致 | 用同步头触发；判断 A1 的时长是否超出窗口，超出则判为无法判定 |
+| 两个解码引擎使用了不同的参数 | 引擎分歧被误认为链路问题 | 两个引擎共用同一份配置 |
+| 内置解码事件表的时间范围小于存储深度 | 引擎 S 的结果偏短 | 实测确认事件表范围；范围不足时以引擎 R 为主，并在报告中说明 |
+| 自研解码器扩展时影响 plan2 的调用方 | 已有功能回归 | 新参数全部带默认值，运行现有测试 |
+| 设备并发访问导致服务崩溃或设备无响应 | 验证中断 | 所有设备操作放在同一把锁内 |
+| 复制第三方解码器代码 | 许可证冲突 | 默认不复制；需要复制时先确定本工程许可证 |
+| sigrok-cli 未安装或版本不同 | 外部引擎不可用 | 外部引擎为可选项，缺失时跳过并注明 |
 
 ---
 
-## 10. 参考链接
+## 10. 需要在设备上确认的事项
 
-**sigrok 生态**
-- sigrok-cli 手册：https://sigrok.org/doc/sigrok-cli/manual/
-- 用 sigrok-cli 控制示波器：https://sigrok.org/wiki/Using_sigrok-cli_with_an_oscilloscope
-- sigrok CLI 解码 I2C CSV 示例：https://manuals.plus/m/1af5df9b69293e632a16a4da366c7d6f27752e5775087fb61e002a930a9875bd
+以下事项来自文档和源码，尚未在本机示波器上验证：
+
+1. `:BUS<n>:DATA?` 返回的事件表中，RS232 模式下是每个字节一条记录，还是起始位、数据位、停止位各一条记录（plan2 中已记录的待验证项）。
+2. 内置解码事件表覆盖的时间范围：是整个存储深度，还是只有屏幕显示的部分。
+3. RS232 触发（条件 `DATA`）是否要求先配置对应的 `:BUS<n>`，以及触发源通道的设置命令。
+4. 在 115200 和 921600 波特对应的数据长度下，示波器实际能达到的采样率和存储深度。
+5. `sigrok-cli` 在本机的安装，以及注解文本的实际格式。
+6. D0~D15 数字通道是否配有逻辑探头；没有的话，这一项不适用。
+
+---
+
+## 11. 参考链接
+
+- 本工程文档：`doc/plan.md`（采集工具）、`doc/plan2.md`（串口日志与波形证据链）、`doc/protocol_decoder_integration.md`（解码器接入分析）
+- RIGOL DHO800/900 编程手册：`doc/DHO800900_ProgrammingGuide_EN.pdf`（`:BUS<n>:MODE` 见 p.47，`:BUS<n>:DATA?` 见 p.50，RS232 触发见 p.383，`:WAVeform:SOURce` 见 p.426）
+- sigrok 命令行手册：https://sigrok.org/doc/sigrok-cli/manual/
+- libsigrokdecode：https://github.com/sigrokproject/libsigrokdecode
+- libsigrok（CSV 输入模块在 `src/input/csv.c`）：https://github.com/sigrokproject/libsigrok
 - PulseView：https://github.com/sigrokproject/pulseview
-
-**编解码往返 / 离线解码库**
-- Ripyl：https://github.com/kevinpt/ripyl （文档：http://kevinpt.github.io/ripyl/）
+- DSView：https://github.com/DreamSourceLab/DSView
+- PXView：https://github.com/PXLogic/PXView
+- ngscopeclient/scopehal：https://github.com/ngscopeclient/scopehal
+- Ripyl：https://github.com/kevinpt/ripyl
 - BusLens：https://github.com/18971181532/buslens
 - WaveLogic MSO：https://github.com/KSHNKMRJHA/wavelogic-mso
-
-**专项 / 参考样例**
+- uart-decode：https://github.com/staxs78/uart-decode
+- oscilloscope_signal_decoder：https://github.com/aleksat90/oscilloscope_signal_decoder
+- silvair-uart-decoder：https://github.com/SilvairGit/silvair-uart-decoder
 - onewirebusByteDecoder：https://github.com/camrtn/onewirebusByteDecoder
-- Silvair UART Decoder：https://github.com/SilvairGit/silvair-uart-decoder
-- PXView / DSView：https://github.com/PXLogic/PXView
-- Hantek Oscilloscope（Rust）：https://github.com/adapt-to-it/hantek-oscilloscope
-- EA-SKILL scope（SCPI 采集参考）：https://github.com/jzl-maker/EA-SKILL/blob/main/commands/scope.md
-- PyScopeRead：https://github.com/panda-alt/PyScopeRead
-- WaveRegression（波形级比对）：https://juejin.cn/post/7680376509945364506
-
-**本方案相关**
-- 现有采集方案：`doc/plan.md`
-- DHO924S 编程指南：https://www.rigol.com/dam/global/downloads/brochures/en/program-guide/oscilloscopes/DHO800900_ProgrammingGuide_EN.pdf
+- pydho800：https://github.com/MasterJubei/pydho800
+- EA-SKILL：https://github.com/jzl-maker/EA-SKILL
