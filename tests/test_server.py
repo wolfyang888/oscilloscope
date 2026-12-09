@@ -195,6 +195,32 @@ def test_snapshot_roundtrip(tmp_path):
     assert loaded["file"] == saved["file"]
 
 
+def test_multichannel_snapshots_share_group_id(tmp_path):
+    service = _service(tmp_path)
+    data = service.waveform_snapshot({"channels": ["CHANnel1", "CHANnel2"], "points": 100})
+    entries = service.list_snapshots()["snapshots"]
+    assert len(entries) == 2
+    assert entries[0]["group"] == entries[1]["group"]
+    assert {e["channel"] for e in entries} == {"CHANnel1", "CHANnel2"}
+    # standalone snapshots still get their own group field
+    single = service.waveform_snapshot({"channel": "CHANnel3", "points": 100})
+    entries = service.list_snapshots()["snapshots"]
+    assert entries[-1]["group"]
+    assert entries[-1]["group"] != entries[0]["group"]
+
+
+def test_console_overlays_snapshots_by_group(tmp_path):
+    """The console must support group overlay and manual multi-select."""
+    from dho_capture.server import CONSOLE_HTML
+
+    assert "let snapSel=new Set()" in CONSOLE_HTML
+    assert "function snapKey(s)" in CONSOLE_HTML
+    assert "function loadWaveFiles(files)" in CONSOLE_HTML
+    assert "async function overlaySelected()" in CONSOLE_HTML
+    assert "ob.onclick=()=>loadWaveFiles(items.map(s=>s.file))" in CONSOLE_HTML
+    assert "function clearSnapSel()" in CONSOLE_HTML
+
+
 def test_waveform_preview_multiple_channels(tmp_path):
     scope = FakeScope()
     service = _service(tmp_path, scope)
@@ -283,6 +309,6 @@ def test_console_renders_low_point_snapshots_and_marks_selection():
     # High point count: keep the min/max envelope so spikes survive.
     assert "minSpan=(hi-lo)/h" in CONSOLE_HTML
     assert "if(mx-mn<minSpan)mx=mn+minSpan" in CONSOLE_HTML
-    assert "let snapSel=''" in CONSOLE_HTML
-    assert "classList.toggle('sel'" in CONSOLE_HTML
+    assert "let snapSel=new Set()" in CONSOLE_HTML
+    assert "el.classList.toggle('sel',on)" in CONSOLE_HTML
     assert "加载波形失败" in CONSOLE_HTML

@@ -557,6 +557,11 @@ class ScopeService:
         name = self._snapshot_name(wf.channel, fmt)
         target = self._waveform_root() / name
         write_waveform(wf, target, fmt)
+        extras = dict(extra or {})
+        # A group ties all channels saved by one multi-channel capture together
+        # so the console can overlay them again later. Fall back to a per-file
+        # id for standalone snapshots and for older entries without the field.
+        group = extras.pop("group", None) or name.rsplit("_", 2)[0]
         entry = {
             "id": name,
             "file": name,
@@ -566,7 +571,8 @@ class ScopeService:
             "points": len(wf),
             "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "xincrement": wf.preamble.xincrement,
-            **(extra or {}),
+            "group": group,
+            **extras,
         }
         self._write_index([*self._read_index(), entry])
         return {"id": name, "file": name, "path": str(target), "saved": True}
@@ -605,10 +611,12 @@ class ScopeService:
         """Read waveform(s) now and persist them according to [storage]."""
         channels = self._channels_from(payload)
         if len(channels) > 1:
+            now = time.time()
+            group = f"wave_{time.strftime('%Y%m%d_%H%M%S', time.localtime(now))}_{int(now * 1000) % 1000:03d}"
             series = []
             for ch in channels:
                 wf = self._acquire_waveform({**payload, "channel": ch})
-                series.append(waveform_payload(wf, source="snapshot", **self._save_waveform(wf)))
+                series.append(waveform_payload(wf, source="snapshot", **self._save_waveform(wf, {"group": group})))
             return {
                 "ok": True, "multi": True, "channels": channels, "series": series,
                 "points": series[0]["points"], "mode": series[0]["mode"], "source": "snapshot",
@@ -633,13 +641,15 @@ class ScopeService:
         extra = {"stopped_at": stopped_at, "event": "external_stop"}
 
         if len(channels) > 1:
+            now = time.time()
+            group = f"wave_{time.strftime('%Y%m%d_%H%M%S', time.localtime(now))}_{int(now * 1000) % 1000:03d}"
             series = []
             for ch in channels:
                 wf = self._acquire_waveform({**request, "channel": ch})
                 series.append(
                     waveform_payload(
                         wf, source="external_stop", scope_stopped=True,
-                        stopped_at=stopped_at, **self._save_waveform(wf, extra),
+                        stopped_at=stopped_at, **self._save_waveform(wf, {**extra, "group": group}),
                     )
                 )
             first = series[0]
@@ -749,6 +759,14 @@ CONSOLE_HTML = """<!doctype html>
  .hint{font-size:11px;color:#8b949e;margin-top:6px}
  .snaps{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px}
  .snaps button{width:auto;margin:0;font-size:11px;padding:4px 7px}
+ .snapGroup{border:1px solid #30363d;border-radius:6px;padding:6px 8px;margin-bottom:6px;width:100%}
+ .snapGroup>.gt{font-size:11px;color:#8b949e;margin-bottom:5px;display:flex;align-items:center;gap:8px}
+ .snapGroup>.gt button{width:auto;margin:0;font-size:11px;padding:2px 8px}
+ .snapChips{display:flex;flex-wrap:wrap;gap:6px}
+ .snapChip{display:inline-flex;align-items:center;gap:4px;border:1px solid #30363d;border-radius:5px;padding:3px 6px;font-size:11px;cursor:pointer}
+ .snapChip:hover{border-color:#58a6ff}
+ .snapChip input{width:auto;margin:0}
+ .snapChip.sel{border-color:#1f6feb;background:#12294a}
  .chbox{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:12px}
  .chbox label{margin:0;white-space:nowrap;color:#e6edf3}
  .chbox input{width:auto}
@@ -813,6 +831,7 @@ CONSOLE_HTML = """<!doctype html>
      <button onclick="waveZoomFactor(0.6)">放大</button><button onclick="waveZoomFactor(1.6)">缩小</button>
      <button onclick="waveReset()">复位</button>
     </div>
+    <div class="row"><button id="overlaySel" onclick="overlaySelected()">叠加显示选中</button><button onclick="clearSnapSel()">清空选择</button><span class="hint">点快照名=叠加同一批全部通道；勾选多个文件=手动叠加</span></div>
     <div class="snaps" id="snapList"></div>
     <pre id="wvMsg"></pre>
    </div>
@@ -1052,21 +1071,69 @@ async function saveCursorSample(){
  for(const item of items)results.push(await post('/api/v1/waveform/sample',item));
  out('wvMsg',results);
 }
-let snapSel='';
+let snapSel=new Set(),SNAPS=[];
+function snapKey(s){return s.group||(s.file.match(/^wave_\\d{8}_\\d{6}/)||[s.file])[0];}
+function markSnapSel(){
+ document.querySelectorAll('.snapChip').forEach(el=>{
+  const on=snapSel.has(el.dataset.file);
+  el.classList.toggle('sel',on);
+  const cb=el.querySelector('input');if(cb)cb.checked=on;
+ });
+ const btn=document.getElementById('overlaySel');
+ if(btn)btn.textContent='叠加显示选中'+(snapSel.size?' ('+snapSel.size+')':'');
+}
+// Load one or more saved snapshots and overlay them as separate coloured series.
+async function loadWaveFiles(files){
+ files=[...new Set(files||[])];
+ if(!files.length){out('wvMsg','请先勾选波形文件');return;}
+ out('wvMsg','加载 '+files.length+' 个波形…');
+ const series=[],failed=[];
+ for(const f of files){
+  try{
+   const x=await j('/api/v1/waveform/snapshots/'+encodeURIComponent(f));
+   if(!x.ok){failed.push(f);continue;}
+   series.push({channel:x.channel,times:x.times,voltages:x.voltages,points:x.points,preamble:x.preamble,file:f});
+  }catch(e){failed.push(f);}
+ }
+ if(!series.length){out('wvMsg','加载波形失败: '+failed.join(', '));return;}
+ // Keep all series index-aligned when files were captured with different depths.
+ const minPts=Math.min(...series.map(s=>s.points));
+ series.forEach(s=>{if(s.points>minPts){s.times=s.times.slice(0,minPts);s.voltages=s.voltages.slice(0,minPts);s.points=minPts;}});
+ setWave({ok:true,multi:series.length>1,series,channels:series.map(s=>s.channel),
+          points:minPts,mode:series[0].mode||'NORMal',source:'snapshot'});
+ snapSel=new Set(files);markSnapSel();
+ out('wvMsg',{loaded:files,channels:series.map(s=>s.channel),points:minPts});
+}
+async function overlaySelected(){await loadWaveFiles([...snapSel]);}
+function clearSnapSel(){snapSel.clear();markSnapSel();out('wvMsg','已清空选择');}
 async function refreshSnaps(){
  const box=document.getElementById('snapList');
  try{const d=await j('/api/v1/waveform/snapshots');
-  box.innerHTML='';d.snapshots.slice(-10).reverse().forEach(s=>{
-   const b=document.createElement('button');b.textContent=s.file+' ('+s.points+')';
-   if(s.file===snapSel)b.className='sel';
-   b.onclick=()=>j('/api/v1/waveform/snapshots/'+encodeURIComponent(s.file)).then(x=>{
-    if(!x.ok){out('wvMsg',x);return;}
-    snapSel=s.file;
-    box.querySelectorAll('button').forEach(el=>el.classList.toggle('sel',el===b));
-    setWave(x);
-    out('wvMsg',{loaded:s.file,channel:x.channel,points:x.points,path:x.path});
-   }).catch(e=>out('wvMsg','加载波形失败: '+e));
-   box.appendChild(b);});
+  SNAPS=d.snapshots||[];
+  const groups=new Map();
+  SNAPS.slice(-12).reverse().forEach(s=>{
+   const k=snapKey(s);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(s);});
+  box.innerHTML='';
+  for(const [k,items] of groups){
+   const g=document.createElement('div');g.className='snapGroup';
+   const head=document.createElement('div');head.className='gt';
+   const label=document.createElement('span');
+   label.textContent=k.replace(/^wave_/,'')+' · '+items.length+' 通道';
+   const ob=document.createElement('button');ob.textContent='叠加本组';
+   ob.onclick=()=>loadWaveFiles(items.map(s=>s.file));
+   head.appendChild(label);head.appendChild(ob);g.appendChild(head);
+   const chips=document.createElement('div');chips.className='snapChips';
+   items.forEach(s=>{
+    const chip=document.createElement('label');chip.className='snapChip';chip.dataset.file=s.file;
+    const cb=document.createElement('input');cb.type='checkbox';cb.checked=snapSel.has(s.file);
+    cb.onchange=()=>{if(cb.checked)snapSel.add(s.file);else snapSel.delete(s.file);markSnapSel();};
+    const nm=document.createElement('span');nm.textContent=s.channel.replace('CHANnel','CH')+' ('+s.points+')';
+    nm.title=s.file;nm.onclick=e=>{e.preventDefault();loadWaveFiles([s.file]);};
+    chip.appendChild(cb);chip.appendChild(nm);chips.appendChild(chip);
+   });
+   g.appendChild(chips);box.appendChild(g);
+  }
+  markSnapSel();
  }catch(e){}
 }
 // ---- 设备连接（USB / LAN）----
