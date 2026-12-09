@@ -35,6 +35,9 @@ class RecordScreenConfig:
     interval_ms: int = 200
     duration_s: int = 10
     wait_trigger: bool = False
+    # Also capture waveform samples alongside every screen frame.
+    waveform_channels: list[str] = field(default_factory=list)
+    waveform_points: int = 1000
 
 
 @dataclass

@@ -30,6 +30,9 @@ filename_pattern = "dho924s_{seq:06d}.png"
 interval_ms = 200
 duration_s = 10
 wait_trigger = false
+# 每帧同时读取波形采样；留空 = 只录屏幕。前端勾选框可覆盖此项。
+waveform_channels = []
+waveform_points = 1000
 
 [record_waveform]
 frames = 100

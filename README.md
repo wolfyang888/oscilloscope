@@ -218,6 +218,23 @@ captures/rec_demo/
 └── session.json
 ```
 
+**录屏同时采集波形**（Web 控制台录屏卡片勾选 CH1~CH4，或 HTTP 传
+`waveform_channels`）：每帧在与截图同一持锁设备窗口内读取 `:WAVeform:DATA?`
+的 NORMal 采样，存到 `waveforms/` 子目录，`session.json` 每帧的 `waveforms`
+字段记录对应文件：
+
+```text
+captures/rec_demo/
+├── frame_000001.png
+├── waveforms/
+│   ├── wave_000001_ch1.csv
+│   └── wave_000001_ch2.csv
+└── session.json     # frames[0].waveforms = [{channel, file, points, xincrement}, ...]
+```
+
+波形读取失败不会影响该帧截图，错误记入 `session.json` 的 `errors` 与该帧的
+`waveform_errors`。回放时每帧会列出对应波形文件链接，可直接打开核对采样值。
+
 返回的 JSON 摘要（真机实测，3 秒 / 500 ms 间隔）：
 
 ```json
@@ -374,9 +391,10 @@ curl -X POST http://127.0.0.1:8765/api/v1/trigger \
 | GET | `/api/v1/waveform/snapshots` | 已保存的波形快照列表 |
 | GET | `/api/v1/waveform/snapshots/{name}` | 回读一份快照 |
 | POST | `/api/v1/waveform/sample` | 追加保存光标处采样点 |
-| POST | `/api/v1/record/screen/start` | 启动录屏（后台线程） |
+| POST | `/api/v1/record/screen/start` | 启动录屏（后台线程；`waveform_channels` 可每帧同时采波形） |
 | POST | `/api/v1/record/screen/stop` | 停止录屏 |
 | GET | `/api/v1/record/status` | 录屏进度 |
+| GET | `/api/v1/record/sessions` | 列出所有录屏会话（含每帧波形文件引用，供回放用） |
 | POST | `/api/v1/record/waveform/start` | 启动机内波形录制 |
 | POST | `/api/v1/record/waveform/stop` | 停止机内波形录制 |
 | GET | `/api/v1/record/waveform` | 机内录制状态 |

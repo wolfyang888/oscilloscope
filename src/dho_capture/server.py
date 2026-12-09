@@ -361,6 +361,20 @@ class ScopeService:
         duration_s = float(payload.get("duration_s", self.config.record_screen.duration_s))
         fmt = str(payload.get("format", self.config.capture.format)).upper()
         wait_trigger = bool(payload.get("wait_trigger", self.config.record_screen.wait_trigger))
+        # Per-frame waveform capture; request may override the configured channels.
+        if "waveform_channels" in payload:
+            raw_ch = payload["waveform_channels"]
+            if isinstance(raw_ch, str):
+                wave_channels = [c.strip() for c in raw_ch.split(",") if c.strip()]
+            elif isinstance(raw_ch, list):
+                wave_channels = [str(c).strip() for c in raw_ch if str(c).strip()]
+            else:
+                wave_channels = []
+        else:
+            wave_channels = list(self.config.record_screen.waveform_channels)
+        wave_points = int(
+            payload.get("waveform_points") or self.config.record_screen.waveform_points
+        )
         out_dir = Path(self.config.http.output_root) / Path(session).name
 
         job = RecordingJob(
@@ -382,6 +396,9 @@ class ScopeService:
                     stop_event=job.stop_event,
                     on_frame=lambda n, entry: setattr(job, "frames", n),
                     lock=self.lock,
+                    waveform_channels=wave_channels,
+                    waveform_points=wave_points,
+                    waveform_format=self.config.storage.format,
                 )
                 job.result = result
             except Exception as exc:  # noqa: BLE001
@@ -398,6 +415,8 @@ class ScopeService:
             "session_dir": job.session_dir,
             "interval_ms": interval_ms,
             "duration_s": duration_s,
+            "waveform_channels": wave_channels,
+            "waveform_points": wave_points,
         }
 
     def recording_status(self) -> dict[str, Any]:
@@ -420,6 +439,37 @@ class ScopeService:
         job.stop_event.set()
         job.thread.join(timeout=20)
         return {"ok": True, **self.recording_status()}
+
+    def list_record_sessions(self) -> dict[str, Any]:
+        """List screen-recording sessions by reading each session.json."""
+        root = self._root()
+        sessions: list[dict[str, Any]] = []
+        if root.exists():
+            for meta in sorted(root.glob("*/session.json")):
+                try:
+                    data = json.loads(meta.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                name = meta.parent.name
+                frames = data.get("frames") or []
+                sessions.append(
+                    {
+                        "name": name,
+                        "session_dir": data.get("session_dir", name),
+                        "frame_count": data.get("frame_count", len(frames)),
+                        "started_at": data.get("started_at", ""),
+                        "finished_at": data.get("finished_at", ""),
+                        "interval_ms": data.get("requested_interval_ms", 0),
+                        "duration_s": data.get("requested_duration_s", 0),
+                        "effective_fps": data.get("effective_fps", 0),
+                        "stopped_early": data.get("stopped_early", False),
+                        "errors": data.get("errors", []),
+                        "format": data.get("format", "PNG"),
+                        "frames": frames,
+                    }
+                )
+        sessions.sort(key=lambda s: s.get("started_at", ""), reverse=True)
+        return {"ok": True, "count": len(sessions), "sessions": sessions}
 
     def start_waveform_recording(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
@@ -699,6 +749,13 @@ CONSOLE_HTML = """<!doctype html>
  .ruleRow input[type=text]{flex:1.4}.ruleRow input[type=number]{flex:.5}
  .ruleRow button{width:auto;margin:0;padding:4px 7px;flex:0 0 auto}
  .mini{font-size:10px;color:#8b949e}
+ .overlay{position:fixed;inset:0;background:rgba(0,0,0,.82);display:none;z-index:50;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:18px}
+ .overlay.on{display:flex}
+ .overlay img{width:auto;max-width:min(94vw,1100px);max-height:70vh;object-fit:contain;border-radius:6px}
+ .bar{display:flex;gap:8px;align-items:center;width:min(94vw,1100px);color:#c9d1d9;font-size:12px;flex-wrap:wrap}
+ .bar button{width:auto;margin:0;padding:6px 10px}
+ .bar input[type=range]{flex:1;min-width:180px;padding:0}
+ .bar select{width:auto;padding:5px}
 </style></head><body>
 <header><span class="dot" id="dot"></span><h1>DHO924S 控制台</h1>
 <span id="idn" style="font-size:12px;color:#8b949e"></span></header>
@@ -774,12 +831,34 @@ CONSOLE_HTML = """<!doctype html>
   <div class="card"><h2>录屏</h2>
    <div class="row"><div><label>间隔 (ms)</label><input id="interval" type="number" value="500"></div>
    <div><label>时长 (s)</label><input id="duration" type="number" value="10"></div></div>
+   <label>同时采集波形（每帧，留空则只录屏）</label>
+   <div class="chbox">
+    <label><input type="checkbox" id="rw1"> CH1</label>
+    <label><input type="checkbox" id="rw2"> CH2</label>
+    <label><input type="checkbox" id="rw3"> CH3</label>
+    <label><input type="checkbox" id="rw4"> CH4</label>
+   </div>
    <button class="primary" onclick="startRec()">开始录屏</button>
    <button onclick="stopRec()">停止录屏</button>
+   <label>回放会话</label><select id="replaySession"><option value="">— 加载中 —</option></select>
+   <div class="row"><button onclick="openReplay()">▶ 回放</button><button onclick="refreshReplaySessions()">刷新列表</button></div>
    <pre id="recOut"></pre></div>
   <div class="card"><h2>文件</h2><pre id="files"></pre></div>
  </div>
 </main>
+<div id="replayOverlay" class="overlay">
+ <div class="bar" style="justify-content:space-between"><b id="replayTitle">回放</b><button onclick="closeReplay()" style="background:#9e3b2e">关闭 ✕</button></div>
+ <img id="replayImg" alt="回放帧">
+ <div class="bar">
+  <button onclick="replayStep(-1)">◀ 上一帧</button>
+  <button id="replayPlay" class="primary" onclick="replayToggle()">▶ 播放</button>
+  <button onclick="replayStep(1)">下一帧 ▶</button>
+  <input id="replaySeek" type="range" min="0" max="0" value="0" oninput="replaySeekTo(this.value)">
+  <span id="replayPos">0 / 0</span>
+  <select id="replaySpeed"><option value="1">1×</option><option value="2">2×</option><option value="0.5">0.5×</option><option value="4">4×</option></select>
+ </div>
+ <div id="replayMeta" class="bar" style="justify-content:flex-start"></div>
+</div>
 <script>
 const out=(id,v)=>document.getElementById(id).textContent=typeof v==='string'?v:JSON.stringify(v,null,1);
 async function j(url,opt){const r=await fetch(url,opt);return r.json();}
@@ -1012,8 +1091,70 @@ async function waitTrigger(){
  out('trigOut','等待中...');
  out('trigOut',await post('/api/v1/trigger/wait',{source:document.getElementById('source').value,slope:document.getElementById('slope').value,level:parseFloat(document.getElementById('level').value),sweep:'SINGle',timeout_ms:10000}));refresh();}
 async function startRec(){
- out('recOut',await post('/api/v1/record/screen/start',{interval_ms:parseInt(document.getElementById('interval').value),duration_s:parseFloat(document.getElementById('duration').value)}));}
-async function stopRec(){out('recOut',await post('/api/v1/record/screen/stop'));}
+ const chans=['CHANnel1','CHANnel2','CHANnel3','CHANnel4'].filter((c,i)=>document.getElementById('rw'+(i+1)).checked);
+ out('recOut',await post('/api/v1/record/screen/start',{interval_ms:parseInt(document.getElementById('interval').value),duration_s:parseFloat(document.getElementById('duration').value),waveform_channels:chans}));}
+async function stopRec(){out('recOut',await post('/api/v1/record/screen/stop'));refreshReplaySessions();}
+// ----- 录屏回放 -----
+let RPLAY={sessions:[],cur:null,frames:[],idx:0,timer:null};
+async function refreshReplaySessions(){
+ try{
+  const d=await j('/api/v1/record/sessions');
+  RPLAY.sessions=d.sessions||[];
+  const sel=document.getElementById('replaySession');
+  sel.innerHTML=RPLAY.sessions.length
+   ?RPLAY.sessions.map((s,i)=>'<option value="'+i+'">'+s.name+' · '+s.frame_count+'帧 · '+s.started_at+'</option>').join('')
+   :'<option value="">— 暂无录制会话 —</option>';
+ }catch(e){out('recOut',{error:String(e)});}
+}
+function openReplay(){
+ const sel=document.getElementById('replaySession');
+ if(sel.value===''||!RPLAY.sessions.length){out('recOut','没有可回放的录制会话，请先录屏');return;}
+ const s=RPLAY.sessions[parseInt(sel.value)];
+ RPLAY.cur=s;RPLAY.frames=s.frames||[];RPLAY.idx=0;
+ document.getElementById('replayOverlay').classList.add('on');
+ document.getElementById('replayTitle').textContent='回放 · '+s.name+'  ('+s.frame_count+' 帧 / '+s.effective_fps+' fps)';
+ const seek=document.getElementById('replaySeek');seek.max=Math.max(0,RPLAY.frames.length-1);seek.value=0;
+ const meta=s.errors&&s.errors.length?('错误: '+s.errors.join('; ')):
+  (s.stopped_early?'提前停止 · ':'')+'间隔 '+s.interval_ms+'ms · 时长 '+s.duration_s+'s · 格式 '+s.format;
+ document.getElementById('replayMeta').textContent=meta;
+ showReplayFrame();
+}
+function showReplayFrame(){
+ const f=RPLAY.frames[RPLAY.idx];if(!f)return;
+ document.getElementById('replayImg').src='/api/v1/files/'+encodeURIComponent(RPLAY.cur.name+'/'+f.file)+'?t='+Date.now();
+ document.getElementById('replaySeek').value=RPLAY.idx;
+ document.getElementById('replayPos').textContent=(RPLAY.idx+1)+' / '+RPLAY.frames.length;
+ document.getElementById('replayTitle').textContent='回放 · '+RPLAY.cur.name+' — 帧 '+f.seq+' · 相对 '+f.elapsed_ms+'ms · 触发 '+f.trigger_status;
+ // Show this frame's waveform files as clickable links (open CSV in new tab).
+ const waves=f.waveforms||[];
+ const meta=document.getElementById('replayMeta');
+ meta.innerHTML='<span style="color:#8b949e">帧 '+f.seq+' · '+f.saved_at+'</span>'+
+  (waves.length?waves.map(w=>'<a style="color:#58a6ff;text-decoration:none" target="_blank" href="/api/v1/files/'+
+   encodeURIComponent(RPLAY.cur.name+'/'+w.file)+'">'+w.channel.replace('CHANnel','CH')+' ('+w.points+'点)</a>').join('   ')
+   :'<span style="color:#8b949e">本帧无波形数据（录制时未勾选通道）</span>');
+}
+function replayStep(d){
+ if(!RPLAY.frames.length)return;
+ RPLAY.idx=clamp(RPLAY.idx+d,0,RPLAY.frames.length-1);showReplayFrame();
+}
+function replaySeekTo(v){RPLAY.idx=clamp(parseInt(v)||0,0,RPLAY.frames.length-1);showReplayFrame();}
+function replayToggle(){
+ const btn=document.getElementById('replayPlay');
+ if(RPLAY.timer){clearInterval(RPLAY.timer);RPLAY.timer=null;btn.textContent='▶ 播放';return;}
+ if(!RPLAY.frames.length)return;
+ btn.textContent='⏸ 暂停';
+ const sp=parseFloat(document.getElementById('replaySpeed').value)||1;
+ const base=(RPLAY.cur.interval_ms||500)/sp;
+ RPLAY.timer=setInterval(()=>{
+  if(RPLAY.idx>=RPLAY.frames.length-1){replayToggle();return;}
+  RPLAY.idx++;showReplayFrame();
+ },base);
+}
+function closeReplay(){
+ if(RPLAY.timer){clearInterval(RPLAY.timer);RPLAY.timer=null;}
+ document.getElementById('replayPlay').textContent='▶ 播放';
+ document.getElementById('replayOverlay').classList.remove('on');
+}
 async function tick(){
  try{const s=await j('/api/v1/scope');
   document.getElementById('dot').className='dot'+(s.connected?' on':'');
@@ -1032,6 +1173,7 @@ setInterval(tick,3000);tick();
 j('/api/v1/connections').then(d=>{if(d.active&&d.active.connected){
  out('connOut','已连接: '+d.active.resource+'  ('+d.active.model+')');}}).catch(()=>{});
 j('/api/v1/files').then(f=>out('files',f.files.slice(-12))).catch(()=>{});
+refreshReplaySessions();
 refreshSnaps();
 window.addEventListener('resize',()=>{if(currentTab==='wave'){drawWave();}});
 // 勾选通道后自动重新取数，避免画布停留在旧的通道组合
@@ -1153,6 +1295,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/v1/record/status":
             self._guard(lambda: {"ok": True, **self.service.recording_status()})
+            return
+        if path == "/api/v1/record/sessions":
+            self._guard(lambda: self.service.list_record_sessions())
             return
         if path == "/api/v1/record/waveform":
             self._guard(lambda: {"ok": True, **self.service.waveform_state()})

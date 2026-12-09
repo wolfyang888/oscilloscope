@@ -24,6 +24,7 @@ from typing import Any, Callable, Protocol
 from .errors import DhoCaptureError
 from .screenshot import capture_image
 from .trigger import TriggerController
+from .waveform import read_waveform, write_waveform
 
 
 class CaptureTransport(Protocol):
@@ -82,15 +83,28 @@ def record_screen(
     on_frame: Callable[[int, dict[str, Any]], None] | None = None,
     max_frames: int | None = None,
     lock: threading.Lock | threading.RLock | None = None,
+    waveform_channels: list[str] | None = None,
+    waveform_points: int = 1000,
+    waveform_format: str = "csv",
 ) -> RecordResult:
     """Capture a screenshot every ``interval_ms`` for ``duration_s`` seconds.
 
     With ``wait_trigger`` the scope is re-armed before every frame and the loop
     blocks until the trigger fires, giving one frame per trigger event.
+
+    When ``waveform_channels`` is non-empty, the raw samples of each channel
+    are read in the same locked device window as the screenshot and written to
+    ``waveforms/`` under the session directory. Each frame entry records the
+    corresponding waveform files in its ``waveforms`` field.
     """
     out = Path(session_dir)
     out.mkdir(parents=True, exist_ok=True)
     fmt = fmt.upper()
+    wave_fmt = waveform_format.lower().lstrip(".")
+    wave_channels = list(waveform_channels or [])
+    wave_dir = out / "waveforms"
+    if wave_channels:
+        wave_dir.mkdir(parents=True, exist_ok=True)
     started_at = _now()
     t0 = time.monotonic()
     deadline = t0 + max(0.0, duration_s)
@@ -124,6 +138,31 @@ def record_screen(
                     status = trigger.status() if trigger is not None else ""
 
                 payload = capture_image(transport, fmt)
+                # Read waveform samples in the same exclusive device window as
+                # the screenshot. A failure here must not discard the screenshot.
+                wave_files: list[dict[str, Any]] = []
+                wave_errors: list[str] = []
+                for channel in wave_channels:
+                    try:
+                        wf = read_waveform(
+                            transport,
+                            channel=channel,
+                            mode="NORMal",
+                            fmt="WORD",
+                            points=waveform_points,
+                        )
+                        wname = f"wave_{seq:06d}_{channel.replace('CHANnel', 'CH').lower()}.{wave_fmt}"
+                        write_waveform(wf, wave_dir / wname, wave_fmt)
+                        wave_files.append(
+                            {
+                                "channel": channel,
+                                "file": f"waveforms/{wname}",
+                                "points": len(wf),
+                                "xincrement": wf.preamble.xincrement,
+                            }
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        wave_errors.append(f"{channel}: {type(exc).__name__}: {exc}")
             name = _frame_name(seq, fmt)
             (out / name).write_bytes(payload)
             entry = {
@@ -133,7 +172,11 @@ def record_screen(
                 "trigger_status": status,
                 "elapsed_ms": int((time.monotonic() - frame_start) * 1000),
                 "saved_at": _now(),
+                "waveforms": wave_files,
             }
+            if wave_errors:
+                entry["waveform_errors"] = wave_errors
+                errors.extend(f"frame {seq} waveform {e}" for e in wave_errors)
             frames.append(entry)
             seq += 1
             if on_frame is not None:

@@ -95,6 +95,35 @@ def test_recording_lifecycle(tmp_path):
     assert status["frames"] >= 1
 
 
+def test_screen_recording_with_waveforms_via_service(tmp_path):
+    service = _service(tmp_path)
+    started = service.start_screen_recording(
+        {
+            "interval_ms": 10,
+            "duration_s": 0.05,
+            "session": "s_wave",
+            "waveform_channels": ["CHANnel1", "CHANnel2"],
+            "waveform_points": 128,
+        }
+    )
+    assert started["ok"] is True
+    assert started["waveform_channels"] == ["CHANnel1", "CHANnel2"]
+    service.job.thread.join(timeout=10)
+    status = service.recording_status()
+    assert status["running"] is False
+
+    # The session is under output_root, with waveform CSVs per frame.
+    sessions = service.list_record_sessions()
+    assert sessions["count"] >= 1
+    s = next(x for x in sessions["sessions"] if x["name"] == "s_wave")
+    assert s["frame_count"] >= 1
+    first = s["frames"][0]
+    assert len(first["waveforms"]) == 2
+    for w in first["waveforms"]:
+        assert (tmp_path / "s_wave" / w["file"]).exists()
+        assert w["points"] == 128
+
+
 def test_waveform_preview_reads_samples(tmp_path):
     scope = FakeScope()
     service = _service(tmp_path, scope)

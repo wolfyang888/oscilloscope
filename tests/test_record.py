@@ -36,6 +36,59 @@ def test_record_screen_writes_frames_and_session(tmp_path):
     assert data["frames"][0]["trigger_status"] in ("", "AUTO")
 
 
+def test_record_screen_captures_waveforms_alongside_frames(tmp_path):
+    scope = FakeScope()
+    session = tmp_path / "s_wave"
+    result = record_screen(
+        scope,
+        session,
+        interval_ms=10,
+        duration_s=5.0,
+        max_frames=2,
+        waveform_channels=["CHANnel1", "CHANnel2"],
+        waveform_points=64,
+    )
+    assert result.frame_count == 2
+
+    data = json.loads((session / "session.json").read_text(encoding="utf-8"))
+    assert len(data["frames"]) == 2
+    for frame in data["frames"]:
+        waves = frame["waveforms"]
+        assert len(waves) == 2
+        assert {w["channel"] for w in waves} == {"CHANnel1", "CHANnel2"}
+        for w in waves:
+            assert (session / w["file"]).exists()
+            assert (session / w["file"]).stat().st_size > 0
+            assert w["points"] == 64
+
+    csvs = sorted(p.name for p in (session / "waveforms").glob("*.csv"))
+    assert len(csvs) == 4
+    assert csvs[0].startswith("wave_000001_")
+
+
+def test_record_screen_waveform_failure_keeps_screenshot(tmp_path):
+    class WaveFailScope(FakeScope):
+        def query_binary(self, cmd: str) -> bytes:
+            if "WAVEFORM:DATA" in cmd.upper():
+                raise RuntimeError("wave read failed")
+            return super().query_binary(cmd)
+
+    session = tmp_path / "s_wave_fail"
+    result = record_screen(
+        WaveFailScope(),
+        session,
+        interval_ms=10,
+        duration_s=5.0,
+        max_frames=1,
+        waveform_channels=["CHANnel1"],
+    )
+    assert result.frame_count == 1
+    assert (session / "frame_000001.png").exists()
+    data = json.loads((session / "session.json").read_text(encoding="utf-8"))
+    assert data["frames"][0]["waveforms"] == []
+    assert any("wave read failed" in e for e in data["errors"])
+
+
 def test_record_screen_continues_seq_in_existing_session(tmp_path):
     scope = FakeScope()
     session = tmp_path / "s2"
