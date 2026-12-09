@@ -936,6 +936,11 @@ function drawWave(){
    let mn=Infinity,mx=-Infinity;
    for(let i=i0;i<=i1;i++){if(vv[i]<mn)mn=vv[i];if(vv[i]>mx)mx=vv[i];}
    if(mn===Infinity)continue;
+   // When samples are fewer than canvas columns, i0===i1 and mn===mx, which
+   // makes a zero-length segment that canvas silently drops. Give every point
+   // at least one pixel of height so low-point-count snapshots still render.
+   const minSpan=(hi-lo)/h;
+   if(mx-mn<minSpan)mx=mn+minSpan;
    ctx.moveTo(x+0.5,y(mn));ctx.lineTo(x+0.5,y(mx));
   }
   ctx.stroke();
@@ -1038,12 +1043,20 @@ async function saveCursorSample(){
  for(const item of items)results.push(await post('/api/v1/waveform/sample',item));
  out('wvMsg',results);
 }
+let snapSel='';
 async function refreshSnaps(){
  const box=document.getElementById('snapList');
  try{const d=await j('/api/v1/waveform/snapshots');
   box.innerHTML='';d.snapshots.slice(-10).reverse().forEach(s=>{
    const b=document.createElement('button');b.textContent=s.file+' ('+s.points+')';
-   b.onclick=()=>j('/api/v1/waveform/snapshots/'+encodeURIComponent(s.file)).then(x=>{if(x.ok){setWave(x);out('wvMsg',{loaded:s.file,path:x.path});}});
+   if(s.file===snapSel)b.className='sel';
+   b.onclick=()=>j('/api/v1/waveform/snapshots/'+encodeURIComponent(s.file)).then(x=>{
+    if(!x.ok){out('wvMsg',x);return;}
+    snapSel=s.file;
+    box.querySelectorAll('button').forEach(el=>el.classList.toggle('sel',el===b));
+    setWave(x);
+    out('wvMsg',{loaded:s.file,channel:x.channel,points:x.points,path:x.path});
+   }).catch(e=>out('wvMsg','加载波形失败: '+e));
    box.appendChild(b);});
  }catch(e){}
 }

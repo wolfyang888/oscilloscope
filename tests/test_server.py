@@ -267,3 +267,18 @@ def test_configure_connection_lan_with_injected_transport(tmp_path, monkeypatch)
     assert result["model"] == "DHO924S"
     assert calls["ip"] == "1.2.3.4"
     assert service.state.connected is True
+
+
+def test_console_renders_low_point_snapshots_and_marks_selection():
+    """Snapshot files must draw and stay highlighted after loading.
+
+    A 1000-point snapshot on a ~1000px canvas used to produce zero-length
+    segments (i0 == i1 => mn == mx), which canvas drops silently.
+    """
+    from dho_capture.server import CONSOLE_HTML
+
+    assert "minSpan=(hi-lo)/h" in CONSOLE_HTML
+    assert "if(mx-mn<minSpan)mx=mn+minSpan" in CONSOLE_HTML
+    assert "let snapSel=''" in CONSOLE_HTML
+    assert "classList.toggle('sel'" in CONSOLE_HTML
+    assert "加载波形失败" in CONSOLE_HTML
