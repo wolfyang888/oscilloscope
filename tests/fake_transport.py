@@ -1,0 +1,90 @@
+"""Shared fake transport for trigger/record/server tests (no hardware)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from dho_capture.utils.ieee488 import build_binary_block
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 96 + b"IEND\xaeB`\x82"
+
+_DEFAULT_STATE = {
+    ":TRIGGER:MODE?": "EDGE",
+    ":TRIGGER:EDGE:SOURCE?": "CHAN1",
+    ":TRIGGER:EDGE:SLOPE?": "NEG",
+    ":TRIGGER:EDGE:LEVEL?": "1.480000E+1",
+    ":TRIGGER:SWEEP?": "AUTO",
+    ":TRIGGER:STATUS?": "AUTO",
+    ":RECORD:WRECORD:ENABLE?": "0",
+    ":RECORD:WRECORD:FRAMES?": "30",
+    ":RECORD:WRECORD:FMAX?": "30",
+    ":RECORD:WRECORD:FINTERVAL?": "1.000000E-8",
+    ":RECORD:WRECORD:OPERATE?": "STOP",
+}
+
+
+class FakeScope:
+    """Minimal SCPI responder: records writes, answers known queries."""
+
+    resource_name = "FAKE::SCOPE::INSTR"
+
+    def __init__(self, idn: str = "RIGOL TECHNOLOGIES,DHO924S,DS1A0000001,00.01.04"):
+        self.idn = idn
+        self.writes: list[str] = []
+        self.state: dict[str, str] = dict(_DEFAULT_STATE)
+        self.status_queue: list[str] = []
+        self.streams: list[bytes] = []
+        self.closed = False
+
+    # ----- lifecycle --------------------------------------------------
+    def connect(self, resource: str = "") -> None:  # pragma: no cover - trivial
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+    # ----- SCPI -------------------------------------------------------
+    def write(self, cmd: str) -> None:
+        self.writes.append(cmd)
+        upper = cmd.strip().upper()
+        # Reflect a few writes so read-back assertions are meaningful.
+        if upper.startswith(":TRIGGER:EDGE:LEVEL "):
+            self.state[":TRIGGER:EDGE:LEVEL?"] = cmd.split(maxsplit=1)[1]
+        elif upper.startswith(":TRIGGER:EDGE:SLOPE "):
+            self.state[":TRIGGER:EDGE:SLOPE?"] = cmd.split(maxsplit=1)[1]
+        elif upper.startswith(":TRIGGER:EDGE:SOURCE "):
+            self.state[":TRIGGER:EDGE:SOURCE?"] = cmd.split(maxsplit=1)[1]
+        elif upper.startswith(":TRIGGER:SWEEP "):
+            self.state[":TRIGGER:SWEEP?"] = cmd.split(maxsplit=1)[1]
+        elif upper == ":SINGLE":
+            self.state[":TRIGGER:SWEEP?"] = "SING"
+            self.state[":TRIGGER:STATUS?"] = "WAIT"
+
+    def query(self, cmd: str, *, strip: bool = True) -> str:
+        upper = " ".join(cmd.strip().upper().split())
+        if upper == "*IDN?":
+            return self.idn
+        if upper == ":TRIGGER:STATUS?" and self.status_queue:
+            # Consume queued statuses; the last one repeats forever.
+            value = self.status_queue.pop(0) if len(self.status_queue) > 1 else self.status_queue[0]
+            self.state[upper] = value
+            return value
+        if upper in self.state:
+            return self.state[upper]
+        return "\n" if strip else "\n"
+
+    def query_binary(self, cmd: str) -> bytes:
+        if self.streams:
+            return self.streams.pop(0)
+        return build_binary_block(PNG_BYTES)
+
+    # ----- helpers ----------------------------------------------------
+    def set_status_sequence(self, *statuses: str) -> None:
+        self.state[":TRIGGER:STATUS?"] = statuses[0]
+        self.status_queue = list(statuses)
+
+    def wrote(self, needle: str) -> bool:
+        return any(needle.upper() in w.upper() for w in self.writes)
+
+    def as_dict(self) -> dict[str, Any]:  # pragma: no cover - debug helper
+        return {"writes": self.writes, "state": self.state}

@@ -1,21 +1,34 @@
 # DHO924S Remote Capture
 
-PC-side tool to control a RIGOL DHO924S oscilloscope over USB TMC or LAN, capture
-screenshots, handle triggers, record screens/waveforms, and expose everything through
-a local HTTP server with a Web UI. Serial-log rules can auto-fire triggers or captures.
+在 PC 上控制 RIGOL DHO924S 示波器：截图、触发控制、录屏、机内波形录制，并通过本机
+HTTP 服务暴露成 REST 接口和一个网页控制台。通信支持 USB TMC 与 LAN Socket。
 
-Status: early implementation. See [doc/plan.md](doc/plan.md) for the full plan.
+完整设计见 [doc/plan.md](doc/plan.md)。
 
-## Requirements
+## 当前实现状态
+
+| 能力 | 命令 | 状态 |
+|---|---|---|
+| 设备枚举 / 识别 | `list-usb`、`probe` | 可用，真机验证 |
+| 截图（PNG/BMP/JPG） | `capture` | 可用，真机验证 |
+| 触发控制（配置/等待/强制） | `trigger show\|set\|wait\|fire\|run\|stop`、`capture --trigger` | 可用，真机验证 |
+| PC 端录屏 | `record-screen` | 可用，真机验证 |
+| 示波器机内波形录制 | `record-waveform start\|stop\|show` | 可用，真机验证 |
+| 本机 HTTP 服务 + 网页控制台 | `serve` | 可用，真机验证 |
+| 波形数据导出 CSV | — | 未实现（doc/plan.md 阶段 7） |
+| 串口规则联动 | — | 仅配置模型，未实现（阶段 11） |
+| LAN 连接 | `--ip` | 本机固件上不可用，见「已知限制」 |
+
+下文所有命令示例都在 DHO924S（固件 `00.01.04`，USB 连接）上实际跑通过。
+
+## 环境要求
 
 - Python 3.10+
-- RIGOL DHO924S connected by USB DEVICE or LAN
-- USB on **Windows**: either bind the USB DEVICE interface to WinUSB (e.g. with
-  Zadig) for the zero-dependency native channel, or install PyVISA + PyUSB +
-  libusb. **USB on Linux/macOS** goes through PyVISA (`pyvisa-py` + `PyUSB` +
-  `libusb-1.0`); the native WinUSB channel is Windows-only.
+- DHO924S 用 USB DEVICE 口或 LAN 连接
+- Windows 上的 USB：安装 PyVISA + PyUSB + libusb（推荐），或把 USB DEVICE
+  接口用 Zadig 绑到 WinUSB 走零依赖原生通道
 
-## Install
+## 安装
 
 ```bash
 python -m venv .venv
@@ -23,114 +36,402 @@ source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -e ".[test]"
 ```
 
-For USB, also install the PyVISA USB stack and a libusb backend:
+USB 还需要装 PyVISA 的 USB 后端：
 
 ```bash
-pip install pyvisa pyvisa-py pyusb libusb-package   # libusb-package ships the DLL on Windows
-# Linux: sudo apt install libusb-1.0-0   (macOS: brew install libusb)
+pip install pyvisa pyvisa-py pyusb libusb-package   # libusb-package 在 Windows 上自带 DLL
 ```
 
-## Quick start
+## 快速开始
 
 ```bash
-# List USB TMC devices and check the driver (no connection needed)
+# 列出 USB TMC 设备（不建立连接）
 PYTHONPATH=src python -m dho_capture list-usb
 
-# Probe / capture over USB TMC (no external dependencies on Windows)
+# 读 *IDN? 确认设备
 PYTHONPATH=src python -m dho_capture --mode usb probe
+
+# 截一张图
 PYTHONPATH=src python -m dho_capture --mode usb capture --format PNG --output shot.png
-
-# Explicit VISA-style resource, VID/PID or serial filter
-PYTHONPATH=src python -m dho_capture --resource USB::0x1AB1::0x044C::DS1A000001::INSTR probe
-PYTHONPATH=src python -m dho_capture --mode usb --vid 0x1AB1 --pid 0x044C probe
-
-# Probe over LAN socket without PyVISA (no external dependencies)
-PYTHONPATH=src python -m dho_capture --ip 192.168.1.100 probe
-PYTHONPATH=src python -m dho_capture --ip 192.168.1.100 capture --format PNG
-
-# Or with a config file
-PYTHONPATH=src python -m dho_capture --config examples/config.toml probe
 ```
 
-Connection modes:
+> **Windows PowerShell 注意**：`PYTHONPATH=src python ...` 是 bash 语法。PowerShell 里要先
+> `$env:PYTHONPATH="src"`，之后同终端内直接 `python -m dho_capture ...`。或者先
+> `pip install -e . --no-deps` 把包装进环境，就不用设 `PYTHONPATH`。
 
-| Mode | Implementation | Notes |
+连接方式：
+
+| mode | 实现 | 说明 |
 |---|---|---|
-| `usb` | PyVISA first, native WinUSB fallback (Windows) | PyVISA needs `pyvisa-py` + `PyUSB` + libusb; WinUSB is Windows-only, zero dependency |
-| `socket` / `lan` | stdlib TCP SCPI client | Port 5025; override with `--port` |
-| `auto` | USB (PyVISA → native WinUSB) → LAN socket | USB is tried first; VXI-11/NI-VISA need PyVISA |
+| `usb` | PyVISA 优先，Windows 下回落原生 WinUSB | 原生通道零依赖 |
+| `socket` / `lan` | 标准库 TCP SCPI 客户端 | 端口 5025，`--port` 可改 |
+| `auto` | USB → LAN socket | USB 优先 |
 
-USB is resolved per platform: PyVISA (pyvisa-py + PyUSB + libusb) runs on
-Windows, Linux and macOS and is preferred; the dependency-free native WinUSB
-channel is used only as a Windows fallback when PyVISA cannot find a USB
-resource. `list-usb` reports `platform`/`native_usb` and merges both sources.
-Without a matching USB device or IP, `--mode usb` fails with a platform-specific
-driver hint rather than silently falling back to LAN.
+## 截图文件放在哪
 
-## USB quick start (step by step)
+所有产物默认落在项目根的 `captures/` 目录（可用 `--output` 或配置里的
+`capture.output_dir` / `http.output_root` 改）。目录结构：
 
-1. Connect the oscilloscope's rear-panel **USB DEVICE** port to the PC with a
-   USB cable. Do not use the USB Host port.
-2. Install the driver for your platform:
-   - **Windows (native channel, optional):** open Zadig → `Options > List All
-     Devices`, select the DHO924S USB TMC interface (VID `1AB1`, PID `044C`),
-     choose `WinUSB` and click `Install Driver`. This replaces the vendor driver;
-     RIGOL's own utility software may stop seeing the device until it is switched
-     back.
-   - **Windows / Linux / macOS (PyVISA channel, preferred):** install
-     `pyvisa`, `pyvisa-py`, `pyusb` and a libusb backend (`libusb-package` on
-     Windows, `libusb-1.0-0` on Linux, `brew install libusb` on macOS). On
-     Linux, add a udev rule if you want non-root access.
-3. Verify discovery:
+```text
+captures/
+├── manifest.json          # 单张截图的追加索引（数组，每截一张追加一条）
+├── dho924s_000001.png     # capture 不带 --output 时的默认命名，序号自增
+├── shot.png               # capture --output shot.png
+├── http_shot.png          # HTTP POST /api/v1/capture 写入
+├── rec_demo/              # 录屏会话（record-screen --session rec_demo）
+│   ├── frame_000001.png
+│   ├── frame_000002.png
+│   ├── ...
+│   └── session.json       # 会话参数、每帧字节数/触发状态/耗时
+└── http_rec/              # HTTP 启动的录屏会话，结构同上
+```
 
-   ```bash
-   PYTHONPATH=src python -m dho_capture list-usb
-   ```
+规则：
 
-   The output lists `platform`, `native_usb`, and any matching resources
-   (PyVISA names like `USB0::0x1AB1::0x044C::...::0::INSTR`, plus the native
-   `USB::1AB1::044C::...::INSTR` form on Windows). An empty list means the
-   driver/backend is missing, the cable is bad, or the device is not plugged in.
-4. Check identity:
+1. **单张截图**写进 `output_dir` 根目录，文件名取 `--filename`；不指定则按
+   `dho924s_{序号:06d}.png` 自增，同时往 `manifest.json` 追加一条记录
+   （`file`/`format`/`trigger_status`/`saved_at`/`idn`）。
+2. **`--output` 给的是完整文件路径**（后缀 `.png`/`.bmp`/`.jpg`）时按路径写，不再自增。
+3. **录屏**每次会话一个子目录，帧文件 `frame_{序号:06d}.png`，会话元数据在 `session.json`。
+   `manifest.json` 不记录录屏帧。
+4. `captures/` 已在 `.gitignore` 里，不会进版本库。
 
-   ```bash
-   PYTHONPATH=src python -m dho_capture --mode usb probe
-   ```
+## 触发（Trigger）
 
-   A successful run prints JSON with `"model": "DHO924S"` and the `*IDN?` string.
-5. Capture a screenshot:
+### 设备侧的触发状态码
 
-   ```bash
-   PYTHONPATH=src python -m dho_capture --mode usb capture --format PNG --output shot.png
-   ```
+`:TRIGger:STATus?` 的取值，实测含义：
 
-   This writes `shot.png` plus `manifest.json` into the output directory.
+| 状态 | 含义 | 工具的判定 |
+|---|---|---|
+| `TD` | 已触发（Triggered） | 立即完成，可以截图 |
+| `WAIT` | 已武装，等触发条件 | 继续轮询 |
+| `RUN` | 正在采集（预触发阶段） | 继续轮询 |
+| `AUTO` | 自动扫描模式在自由运行 | 继续轮询 |
+| `STOP` | 已停止 | 若之前见过 `WAIT`/`RUN`，视为单次采集已完成；否则报错 |
 
-If several instruments are connected, select one with `--serial`, `--vid`/`--pid`,
-or a full `--resource` name. If `probe` times out, close other software that may
-have opened the instrument and re-run `list-usb`.
+单次（Single）模式触发完成后设备报的是 `STOP` 而不是 `TD`——这一点已在真机上
+用 `:TFORce` 确认，工具的等待逻辑据此判定，避免把「设备本来就没在跑」误判成成功。
 
-To use USB from a config file:
+### 用 CLI 设置触发
+
+```bash
+# 查看当前触发设置
+PYTHONPATH=src python -m dho_capture --mode usb trigger show
+
+# 设置边沿触发：CH1、上升沿、电平 -0.704 V、单次扫描
+PYTHONPATH=src python -m dho_capture --mode usb trigger set \
+  --source CHANnel1 --slope POSitive --level -0.704 --sweep SINGle
+```
+
+`trigger set` 会依次下发并回读校验：
+
+```text
+:TRIGger:MODE EDGE
+:TRIGger:EDGE:SOURce CHANnel1
+:TRIGger:EDGE:SLOPe POSitive
+:TRIGger:EDGE:LEVel -0.704
+:TRIGger:SWEep SINGle
+```
+
+参数取值：`--source` 用 `CHANnel1..4`；`--slope` 用 `POSitive|NEGative|RFALl`；
+`--sweep` 用 `AUTO|NORMal|SINGle`。设备回读时会简写成 `CHAN1`/`POS`/`NEG`/`SING`，属正常。
+
+### 等触发后截图
+
+```bash
+# 武装单次采集 → 轮询状态 → 触发后立刻截图（超时 10 秒）
+PYTHONPATH=src python -m dho_capture --mode usb capture --trigger \
+  --trigger-timeout-ms 10000 --output captures/trigger_001.png
+
+# 同一条路径也可以直接用 trigger wait
+PYTHONPATH=src python -m dho_capture --mode usb trigger wait \
+  --arm --timeout-ms 10000 --capture captures/trigger_002.png
+```
+
+`capture --trigger` 的流程是 `:SINGle`（武装）→ 轮询 `:TRIGger:STATus?` → 触发后
+执行 `:DISPlay:DATA? PNG`。截图结果里的 `trigger_status` 字段记录当时的设备状态。
+
+等不到触发时返回明确错误，而不是静默出图：
+
+```json
+{"ok": false, "error": "No trigger within 8.0s (last status WAIT); check source/slope/level, or use --force"}
+```
+
+### 强制触发（信号触发不了时）
+
+```bash
+PYTHONPATH=src python -m dho_capture --mode usb capture --trigger --force \
+  --output captures/trigger_forced.png
+```
+
+`--force` 走 `:TFORce`，不管信号条件直接产生一次采集并截图，`trigger_status` 会是 `STOP`。
+
+### 电平设不对就永远等不到触发
+
+这是实测踩到的第一个坑，务必先量信号再设电平。屏幕右侧测量面板（或
+`:MEASure:` 查询）给出的 `Max`/`Min` 才是信号真实摆幅：
+
+```text
+CH1 实测 Max = -697.33 mV, Min = -710.66 mV
+→ 电平设 -720 mV（在摆幅之外）：永远不会发生正向穿越，状态一直 WAIT
+→ 电平设 -704 mV（摆幅中点）：条件成立
+```
+
+第二个坑：**慢变信号在窄时基下没有边沿**。同一路信号在 `1.00 ms/div`（采集窗口
+10 ms）内几乎是直线，单次模式武装后一直 `WAIT`；把时基放到 `50 ms/div` 后状态
+立刻变成 `RUN`，说明设备开始采集了。调 `:TIMebase:SCALe` 后再试，或直接用 `--force`。
+
+### 运行控制
+
+```bash
+PYTHONPATH=src python -m dho_capture --mode usb trigger run    # :RUN  恢复连续采集
+PYTHONPATH=src python -m dho_capture --mode usb trigger stop   # :STOP 停止采集
+PYTHONPATH=src python -m dho_capture --mode usb trigger fire   # :TFORce 强制触发
+```
+
+## 录播（Recording）
+
+「录播」有两种做法，用途不同：
+
+| 方式 | 命令 | 录什么 | 帧率 | 帧数上限 |
+|---|---|---|---|---|
+| PC 端录屏 | `record-screen` | 示波器屏幕截图序列（PNG） | 约 2–3 fps（受 USB 往返限制） | 只受时长限制 |
+| 机内波形录制 | `record-waveform` | 设备内部的采集帧缓存 | 帧间隔最小到 ns 级 | 受存储深度限制，由 `FMAX?` 给出 |
+
+### PC 端录屏
+
+```bash
+PYTHONPATH=src python -m dho_capture --mode usb record-screen \
+  --interval-ms 500 --duration-s 10 --session rec_demo
+```
+
+输出：
+
+```text
+captures/rec_demo/
+├── frame_000001.png
+├── ...
+└── session.json
+```
+
+返回的 JSON 摘要（真机实测，3 秒 / 500 ms 间隔）：
+
+```json
+{
+  "ok": true,
+  "session_dir": "captures\\rec_demo",
+  "frame_count": 6,
+  "requested_interval_ms": 500,
+  "requested_duration_s": 3.0,
+  "effective_fps": 2.0,
+  "wait_trigger": false,
+  "stopped_early": false,
+  "errors": []
+}
+```
+
+**帧率现实**：单次 `:DISPlay:DATA? PNG` 在 USB 上耗时 0.4–0.6 s（截图约 136 KB），
+所以 `--interval-ms 200` 实际也只能到约 2 fps。`effective_fps` 字段记录真实吞吐，
+不要按 `interval_ms` 推算。
+
+触发门控录屏（每个触发事件录一帧）：
+
+```bash
+PYTHONPATH=src python -m dho_capture --mode usb record-screen \
+  --wait-trigger --duration-s 60 --session per_trigger
+```
+
+`--max-frames N` 可提前收工；中途出错的帧会记进 `session.json` 的 `errors`，
+循环继续，不会整段作废。
+
+### 机内波形录制
+
+```bash
+# 开始录制（帧数会被 FMAX 自动夹到设备上限）
+PYTHONPATH=src python -m dho_capture --mode usb record-waveform start --frames 500 --interval 0.01
+
+# 查询状态
+PYTHONPATH=src python -m dho_capture --mode usb record-waveform show
+
+# 停止
+PYTHONPATH=src python -m dho_capture --mode usb record-waveform stop
+```
+
+`start` 的返回（真机实测）：
+
+```json
+{
+  "ok": true,
+  "requested_frames": 30,
+  "frames": 30,
+  "clamped": false,
+  "frame_max": 30,
+  "frame_interval_s": 0.01,
+  "operate": "RUN"
+}
+```
+
+`frame_max` 由当前存储深度决定，实测这台设备在默认存储深度下只有 30 帧。请求超过
+`frame_max` 时会被夹到上限并把 `clamped` 置 `true`，不会让设备返回 `-222 Data out of range`。
+设备录制期间 `:SINGle` 无效，这是固件行为。
+
+## 本机 HTTP 服务
+
+### 启动
+
+```bash
+PYTHONPATH=src python -m dho_capture --mode usb serve
+# 默认 http://127.0.0.1:8765/
+```
+
+改地址/端口：
+
+```bash
+PYTHONPATH=src python -m dho_capture --mode usb serve --host 127.0.0.1 --port 9000
+```
+
+也可以用配置文件里的 `[http]` 段：
+
+```toml
+[http]
+host = "127.0.0.1"      # 想让局域网访问就改成 0.0.0.0
+port = 8765
+api_key = ""            # 非空则要求 Authorization: Bearer <key>
+output_root = "captures"
+```
+
+启动后：
+
+- 浏览器打开 `http://127.0.0.1:8765/` 就是网页控制台（实时预览、触发设置、录屏、文件列表）
+- 设备连接失败时服务照常启动，采集接口返回 `503` + `{"code":"ScopeNotConnected"}`
+- 示波器是独占资源，所有采集操作串行执行；录屏在后台线程跑
+
+### 用 HTTP 设置触发
+
+控制台页面上可以直接填触发源/边沿/电平/扫描方式。用接口调用时：
+
+```bash
+curl -X POST http://127.0.0.1:8765/api/v1/trigger \
+  -H "Content-Type: application/json" \
+  -d '{"source":"CHANnel1","slope":"POSitive","level":-0.704,"sweep":"SINGle"}'
+```
+
+返回下发的命令序列和回读状态：
+
+```json
+{
+  "ok": true,
+  "commands": [
+    ":TRIGger:MODE EDGE",
+    ":TRIGger:EDGE:SOURce CHANnel1",
+    ":TRIGger:EDGE:SLOPe POSitive",
+    ":TRIGger:EDGE:LEVel -0.704",
+    ":TRIGger:SWEep SINGle"
+  ],
+  "state": {"mode": "EDGE", "source": "CHAN1", "slope": "POS", "level_v": -0.704, "sweep": "SING", "status": "WAIT"}
+}
+```
+
+### 端点一览
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/` | 网页控制台 |
+| GET | `/health` | 健康检查 |
+| GET | `/api/v1/scope` | 设备信息与连接状态 |
+| GET | `/api/v1/capture/preview` | 当前屏幕 PNG，可直接给 `<img src>` |
+| POST | `/api/v1/capture` | 立即截图并落盘 |
+| GET | `/api/v1/trigger` | 读触发设置与状态 |
+| POST | `/api/v1/trigger` | 设置触发参数 |
+| POST | `/api/v1/trigger/fire` | 强制触发 `:TFORce` |
+| POST | `/api/v1/trigger/wait` | 武装单次、等触发、然后截图 |
+| POST | `/api/v1/record/screen/start` | 启动录屏（后台线程） |
+| POST | `/api/v1/record/screen/stop` | 停止录屏 |
+| GET | `/api/v1/record/status` | 录屏进度 |
+| POST | `/api/v1/record/waveform/start` | 启动机内波形录制 |
+| POST | `/api/v1/record/waveform/stop` | 停止机内波形录制 |
+| GET | `/api/v1/record/waveform` | 机内录制状态 |
+| GET | `/api/v1/files` | 列出可下载文件 |
+| GET | `/api/v1/files/{name}` | 下载文件（限定在 output_root 内） |
+
+常用调用：
+
+```bash
+# 立即截图
+curl -X POST http://127.0.0.1:8765/api/v1/capture \
+  -H "Content-Type: application/json" -d '{"format":"PNG","filename":"shot.png"}'
+
+# 等触发后截图
+curl -X POST http://127.0.0.1:8765/api/v1/trigger/wait \
+  -H "Content-Type: application/json" \
+  -d '{"source":"CHANnel1","slope":"POSitive","level":-0.704,"timeout_ms":10000}'
+
+# 录屏 10 秒，间隔 500 ms
+curl -X POST http://127.0.0.1:8765/api/v1/record/screen/start \
+  -H "Content-Type: application/json" \
+  -d '{"interval_ms":500,"duration_s":10,"session":"rec_001"}'
+
+# 查进度 / 提前停止
+curl http://127.0.0.1:8765/api/v1/record/status
+curl -X POST http://127.0.0.1:8765/api/v1/record/screen/stop
+```
+
+`/api/v1/files/{name}` 只允许 `output_root` 内的文件，路径穿越（如 `../secret`）会被拒绝。
+
+## 配置
+
+复制 `examples/config.toml` 后按需改。所有段都可省略，省略即用默认值。
 
 ```toml
 [connection]
-mode = "usb"
+mode = "usb"            # auto | usb | lan | socket
 vid = 0x1AB1
 pid = 0x044C
-serial = ""          # fill in the serial when multiple devices are connected
 timeout_ms = 10000
+
+[trigger]
+source = "CHANnel1"
+slope = "POSitive"
+level = 1.0
+sweep = "SINGle"
+poll_interval_ms = 50
+timeout_ms = 10000
+
+[capture]
+format = "PNG"
+output_dir = "captures"
+
+[record_screen]
+interval_ms = 200
+duration_s = 10
+wait_trigger = false
+
+[record_waveform]
+frames = 100
+interval = 0.01
+
+[http]
+host = "127.0.0.1"
+port = 8765
+output_root = "captures"
 ```
 
-More commands (trigger, record, waveform, HTTP server, Web UI, serial rules) are
-being implemented following the plan in `doc/plan.md`.
+## 已知限制
 
-## Config
+1. **LAN 在这台设备上不可用**。HTTP 80 无响应、5025 端口被 RST、VXI-11
+   `TCPIP::<ip>::INSTR` 超时，断电重启后依旧。当前只能走 USB。
+2. **录屏帧率约 2 fps**，瓶颈是每次截图的 USB 往返，不是软件限速。
+3. **机内录制帧数受存储深度限制**，实测 `FMAX?` = 30；需要更多帧要调大存储深度。
+4. **单次模式等不到触发**多半是电平不在信号摆幅内，或慢变信号在窄时基下没有边沿，
+   见「触发」一节的实测说明。`--force` 可作为兜底。
+5. 波形数据导出 CSV、串口规则联动尚未实现。
 
-Copy `examples/config.toml` and edit connection/trigger/capture sections. All sections
-are optional; defaults apply when omitted.
-
-## Tests
+## 测试
 
 ```bash
 pytest
 ```
+
+当前 68 个测试全部通过，覆盖配置解析、IEEE 488.2 块解析、USB/LAN 传输、
+分片截图重组、触发状态机、录屏循环、HTTP 服务与文件访问防护。

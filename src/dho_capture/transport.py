@@ -143,27 +143,68 @@ class ScopeTransport:
     def query_binary(self, cmd: str) -> bytes:
         """Return the raw IEEE 488.2 binary block (header included).
 
-        Uses write + read_raw to avoid PyVISA backend differences in
-        query_binary_values. The caller parses the block via utils.ieee488.
+        Uses write + read_raw with explicit chunk sizes. A real DHO924S PNG
+        screenshot is ~136 KB while a single Bulk-IN transfer tops out around
+        20480 bytes, so the block must be drained in a loop until the length
+        declared in the ``#<n><len>`` header is satisfied.
         """
         self._require()
+        chunk_size = 20480
         try:
             self._resource.write(cmd)
-            first = self._resource.read_raw(1)
-            if not first or first[0:1] != b"#":
-                # Some backends strip the header; collect until EOF as fallback.
-                rest = self._resource.read_raw()
-                return (first or b"") + (rest or b"")
-            width_byte = self._resource.read_raw(1)
-            width = int(width_byte)
-            length_bytes = self._resource.read_raw(width)
-            payload_len = int(length_bytes)
-            payload = b""
-            while len(payload) < payload_len:
-                chunk = self._resource.read_raw(payload_len - len(payload))
-                if not chunk:
-                    break
-                payload += chunk
-            return b"#" + width_byte + length_bytes + payload
+            first = self._resource.read_raw(chunk_size)
         except Exception as exc:
             raise ScopeTimeoutError(f"SCPI binary query failed: {cmd}: {exc}") from exc
+
+        if not first:
+            raise ScopeTimeoutError(f"SCPI binary query returned no data: {cmd}")
+
+        if first[0:1] != b"#":
+            # Backend stripped the header; drain until a short/empty read.
+            data = first
+            while len(data) % chunk_size == 0:
+                try:
+                    more = self._resource.read_raw(chunk_size)
+                except Exception:  # noqa: BLE001 - device finished sending
+                    break
+                if not more:
+                    break
+                data += more
+            return data
+
+        # Block header: "#" <digits> <payload length, `digits` chars wide>
+        head = first
+        if len(head) < 2:
+            extra = self._read_more(chunk_size)
+            if not extra:
+                raise ScopeTimeoutError(f"Truncated binary block header: {cmd}")
+            head += extra
+        digits = int(head[1:2])
+        header_len = 2 + digits
+        while len(head) < header_len:
+            extra = self._read_more(chunk_size)
+            if not extra:
+                raise ScopeTimeoutError(f"Truncated binary block header: {cmd}")
+            head += extra
+
+        try:
+            payload_len = int(head[2:header_len])
+        except ValueError as exc:
+            raise ScopeTimeoutError(f"Invalid binary block header {head[:12]!r}: {cmd}") from exc
+
+        body = head[header_len:]
+        while len(body) < payload_len:
+            want = min(chunk_size, payload_len - len(body))
+            piece = self._read_more(want)
+            if not piece:
+                break
+            body += piece
+
+        return head[:header_len] + body
+
+    def _read_more(self, size: int) -> bytes:
+        """Read one more chunk, treating a device-side timeout as end-of-data."""
+        try:
+            return self._resource.read_raw(size) or b""
+        except Exception:  # noqa: BLE001 - VI_ERROR_TMO means the device is done
+            return b""

@@ -5,17 +5,26 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from .config import Config, load_config
 from .errors import DhoCaptureError, ScopeNotConnectedError
+from .models import TriggerConfig
 from .platforms import os_name, summary as platform_summary, usb_driver_hint
+from .record import (
+    record_screen,
+    start_waveform_recording,
+    stop_waveform_recording,
+    waveform_record_state,
+)
 from .screenshot import capture_image, save_capture
 from .scope import ensure_supported, identify
 from .socket_transport import SocketTransport, parse_resource_ip
 from .transport import ScopeTransport
+from .trigger import TriggerController
 from .usb_transport import (
     DEFAULT_PID,
     DEFAULT_VID,
@@ -53,6 +62,49 @@ def build_parser() -> argparse.ArgumentParser:
     cap.add_argument("--format", default="", help="PNG | BMP | JPG (default from config)")
     cap.add_argument("--output", default="", help="Output file path or directory")
     cap.add_argument("--filename", default="", help="Filename when --output is a directory")
+    cap.add_argument("--trigger", action="store_true",
+                     help="Arm a single sweep and wait for the trigger before capturing")
+    cap.add_argument("--force", action="store_true",
+                     help="With --trigger: fire :TFORce instead of waiting")
+    cap.add_argument("--trigger-timeout-ms", type=int, default=0,
+                     help="Override the trigger wait timeout")
+
+    trig = sub.add_parser("trigger", help="Inspect and control the trigger")
+    trig_sub = trig.add_subparsers(dest="trigger_action", required=True)
+    trig_sub.add_parser("show", help="Read trigger mode/source/slope/level/sweep/status")
+    tset = trig_sub.add_parser("set", help="Write edge trigger settings")
+    tset.add_argument("--source", default="", help="CHANnel1..4, e.g. CHANnel3")
+    tset.add_argument("--slope", default="", help="POSitive | NEGative | RFALl")
+    tset.add_argument("--level", type=float, default=None, help="Trigger level in volts")
+    tset.add_argument("--sweep", default="", help="AUTO | NORMal | SINGle")
+    twait = trig_sub.add_parser("wait", help="Poll :TRIGger:STATus? until triggered")
+    twait.add_argument("--timeout-ms", type=int, default=0)
+    twait.add_argument("--arm", action="store_true", help="Send :SINGle before waiting")
+    twait.add_argument("--capture", default="", help="Save a screenshot once triggered")
+    trig_sub.add_parser("fire", help="Force a trigger (:TFORce)")
+    trig_sub.add_parser("run", help="Resume acquisitions (:RUN)")
+    trig_sub.add_parser("stop", help="Halt acquisitions (:STOP)")
+
+    rec = sub.add_parser("record-screen", help="Record PC-side screenshot frames")
+    rec.add_argument("--interval-ms", type=int, default=0, help="Delay between frames")
+    rec.add_argument("--duration-s", type=float, default=0.0, help="Recording length")
+    rec.add_argument("--session", default="", help="Session directory name under output dir")
+    rec.add_argument("--format", default="", help="PNG | BMP | JPG")
+    rec.add_argument("--wait-trigger", action="store_true",
+                     help="Re-arm the trigger and record one frame per trigger event")
+    rec.add_argument("--max-frames", type=int, default=0, help="Stop after N frames")
+
+    wrec = sub.add_parser("record-waveform", help="Scope-internal frame recording (:RECord:WRECord)")
+    wrec_sub = wrec.add_subparsers(dest="wrec_action", required=True)
+    wstart = wrec_sub.add_parser("start", help="Enable and start waveform recording")
+    wstart.add_argument("--frames", type=int, default=0, help="Frame count (clamped to FMAX)")
+    wstart.add_argument("--interval", type=float, default=0.0, help="Frame interval in seconds")
+    wrec_sub.add_parser("stop", help="Stop waveform recording")
+    wrec_sub.add_parser("show", help="Show recorder state")
+
+    svc = sub.add_parser("serve", help="Start the local HTTP service and Web console")
+    svc.add_argument("--host", default="", help="Bind address (default from config: 127.0.0.1)")
+    svc.add_argument("--port", type=int, default=0, help="Bind port (default from config: 8765)")
     return parser
 
 
@@ -225,7 +277,8 @@ def _write_manifest(out_dir: Path, entry: dict[str, Any]) -> None:
     manifest.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def run(args: argparse.Namespace) -> dict:
+def _prepare_config(args: argparse.Namespace) -> Config:
+    """Load the config file and apply CLI overrides."""
     config: Config = load_config(args.config)
     if args.mode:
         config.connection.mode = args.mode
@@ -243,6 +296,11 @@ def run(args: argparse.Namespace) -> dict:
         config.connection.serial = args.serial
     if args.timeout_ms:
         config.connection.timeout_ms = args.timeout_ms
+    return config
+
+
+def run(args: argparse.Namespace) -> dict:
+    config = _prepare_config(args)
 
     if args.command == "list-usb":
         return _list_usb(config)
@@ -265,10 +323,29 @@ def run(args: argparse.Namespace) -> dict:
                 "firmware": info.firmware,
             }
 
+        if args.command == "trigger":
+            return _run_trigger(args, config, transport, resource_desc)
+
+        if args.command == "record-waveform":
+            return _run_record_waveform(args, config, transport, resource_desc)
+
+        if args.command == "record-screen":
+            return _run_record_screen(args, config, transport, resource_desc)
+
         if args.command == "capture":
             info = identify(transport)
             ensure_supported(info)
             fmt = (args.format or config.capture.format).upper()
+            trigger_status = ""
+            if args.trigger:
+                ctrl = TriggerController(transport, config.trigger.poll_interval_ms)
+                if args.force:
+                    ctrl.force()
+                    time.sleep(0.3)
+                    trigger_status = ctrl.status()
+                else:
+                    timeout = args.trigger_timeout_ms or config.trigger.timeout_ms
+                    trigger_status = ctrl.arm_and_wait(timeout_ms=timeout)
             payload = capture_image(transport, fmt)
             now = datetime.now().astimezone().isoformat(timespec="seconds")
 
@@ -293,7 +370,7 @@ def run(args: argparse.Namespace) -> dict:
             entry = {
                 "file": filename,
                 "format": fmt,
-                "trigger_status": "",
+                "trigger_status": trigger_status,
                 "saved_at": now,
                 "idn": info.raw,
             }
@@ -312,9 +389,110 @@ def run(args: argparse.Namespace) -> dict:
         transport.close()
 
 
+def _run_trigger(args: argparse.Namespace, config: Config, transport, resource_desc: str) -> dict:
+    ctrl = TriggerController(transport, config.trigger.poll_interval_ms)
+    action = args.trigger_action
+
+    if action == "show":
+        return {"ok": True, "resource": resource_desc, "state": ctrl.read_state().as_dict()}
+
+    if action == "set":
+        cfg = TriggerConfig(
+            type=config.trigger.type,
+            mode=config.trigger.mode,
+            source=args.source or config.trigger.source,
+            slope=args.slope or config.trigger.slope,
+            level=args.level if args.level is not None else config.trigger.level,
+            sweep=args.sweep or config.trigger.sweep,
+            poll_interval_ms=config.trigger.poll_interval_ms,
+            timeout_ms=config.trigger.timeout_ms,
+        )
+        cmds = ctrl.apply(cfg)
+        return {
+            "ok": True,
+            "commands": cmds,
+            "state": ctrl.read_state().as_dict(),
+        }
+
+    if action == "wait":
+        timeout = args.timeout_ms or config.trigger.timeout_ms
+        status = ctrl.arm_and_wait(timeout_ms=timeout) if args.arm else ctrl.wait_trigger(timeout_ms=timeout)
+        out: dict = {"ok": True, "status": status}
+        if args.capture:
+            fmt = config.capture.format.upper()
+            payload = capture_image(transport, fmt)
+            target = Path(args.capture)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+            out.update({"file": target.name, "path": str(target), "bytes": len(payload)})
+        return out
+
+    if action == "fire":
+        ctrl.force()
+        time.sleep(0.3)
+        return {"ok": True, "status": ctrl.status()}
+
+    if action == "run":
+        ctrl.run()
+        time.sleep(0.3)
+        return {"ok": True, "status": ctrl.status()}
+
+    if action == "stop":
+        ctrl.stop()
+        time.sleep(0.3)
+        return {"ok": True, "status": ctrl.status()}
+
+    raise DhoCaptureError(f"Unknown trigger action: {action}")
+
+
+def _run_record_waveform(args: argparse.Namespace, config: Config, transport, resource_desc: str) -> dict:
+    action = args.wrec_action
+    if action == "show":
+        return {"ok": True, **waveform_record_state(transport).as_dict()}
+    if action == "start":
+        frames = args.frames or config.record_waveform.frames
+        interval = args.interval or config.record_waveform.interval
+        return {**start_waveform_recording(transport, frames=frames, interval_s=interval),
+                "resource": resource_desc}
+    if action == "stop":
+        return stop_waveform_recording(transport)
+    raise DhoCaptureError(f"Unknown record-waveform action: {action}")
+
+
+def _run_record_screen(args: argparse.Namespace, config: Config, transport, resource_desc: str) -> dict:
+    session = args.session or f"session_{time.strftime('%Y%m%d_%H%M%S')}"
+    out_dir = Path(config.capture.output_dir) / session
+    fmt = (args.format or config.capture.format).upper()
+    ctrl = TriggerController(transport, config.trigger.poll_interval_ms)
+    result = record_screen(
+        transport,
+        out_dir,
+        interval_ms=args.interval_ms or config.record_screen.interval_ms,
+        duration_s=args.duration_s or config.record_screen.duration_s,
+        fmt=fmt,
+        wait_trigger=args.wait_trigger,
+        trigger=ctrl,
+        max_frames=args.max_frames or None,
+    )
+    return {"ok": True, "resource": resource_desc, **result.as_dict()}
+
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "serve":
+        from .server import serve
+
+        config = _prepare_config(args)
+        return serve(
+            config,
+            lambda: make_transport(config),
+            host=args.host,
+            port=args.port,
+        )
+
     try:
         result = run(args)
     except DhoCaptureError as exc:
