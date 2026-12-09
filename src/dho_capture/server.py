@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .config import Config
 from .errors import DhoCaptureError, ScopeNotConnectedError
@@ -33,6 +33,13 @@ from .record import (
 from .screenshot import capture_image
 from .scope import ensure_supported, identify
 from .trigger import TriggerController
+from .waveform import (
+    append_sample_record,
+    read_waveform,
+    read_waveform_file,
+    waveform_payload,
+    write_waveform,
+)
 
 TransportFactory = Callable[[], tuple[Any, str]]
 
@@ -211,6 +218,16 @@ class ScopeService:
             time.sleep(0.2)
             return {"ok": True, "status": ctrl.status()}
 
+    def set_running(self, running: bool) -> dict[str, Any]:
+        """Resume or freeze acquisition; needed after an external stop."""
+        with self.lock:
+            ctrl = self.trigger()
+            if running:
+                ctrl.run()
+            else:
+                ctrl.stop()
+            return {"ok": True, "running": running}
+
     def wait_and_capture(self, payload: dict[str, Any]) -> dict[str, Any]:
         timeout_ms = int(payload.get("timeout_ms", self.config.trigger.timeout_ms))
         fmt = str(payload.get("format", self.config.capture.format)).upper()
@@ -331,6 +348,199 @@ class ScopeService:
         with self.lock:
             return waveform_record_state(self._require_transport()).as_dict()
 
+    # ----- waveform data / external stop ------------------------------
+    def _waveform_root(self) -> Path:
+        return Path(self.config.storage.waveform_dir).resolve()
+
+    def _sample_root(self) -> Path:
+        return Path(self.config.storage.sample_dir).resolve()
+
+    def _index_path(self) -> Path:
+        return self._waveform_root() / "waveform_index.json"
+
+    def _read_index(self) -> list[dict[str, Any]]:
+        path = self._index_path()
+        if not path.exists():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except (OSError, json.JSONDecodeError):
+            return []
+
+    def _write_index(self, entries: list[dict[str, Any]]) -> None:
+        path = self._index_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(entries[-100:], ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _resolve_in(self, root: Path, name: str) -> Path:
+        candidate = (root / unquote(name)).resolve()
+        if not str(candidate).startswith(str(root)) or not candidate.is_file():
+            raise DhoCaptureError(f"File not found: {name}")
+        return candidate
+
+    def _snapshot_name(self, channel: str, fmt: str) -> str:
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        suffix = f"{int(time.time() * 1000) % 1000:03d}"
+        safe = channel.lower().replace("channel", "ch")
+        return f"wave_{stamp}_{suffix}_{safe}.{fmt}"
+
+    def _acquire_waveform(self, payload: dict[str, Any]) -> Waveform:
+        """Read one waveform under the device lock."""
+        cfg = self.config
+        with self.lock:
+            transport = self._require_transport()
+            channel = str(payload.get("channel") or cfg.waveform.channel)
+            raw_mode = str(payload.get("mode") or cfg.waveform.mode)
+            mode = {"NORMAL": "NORMal", "MAXIMUM": "MAXimum", "RAW": "RAW"}.get(
+                raw_mode.upper(), raw_mode
+            )
+            raw_fmt = str(payload.get("format") or cfg.waveform.format)
+            fmt = {"ASCII": "ASCii", "WORD": "WORD", "BYTE": "BYTE"}.get(
+                raw_fmt.upper(), raw_fmt
+            )
+            default_points = (
+                cfg.storage.preview_points if mode == "NORMal"
+                else cfg.storage.snapshot_points
+            )
+            points = int(payload.get("points") or default_points)
+            return read_waveform(transport, channel=channel, mode=mode, fmt=fmt, points=points)
+
+    def _save_waveform(self, wf: Waveform, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        fmt = self.config.storage.format.lower()
+        name = self._snapshot_name(wf.channel, fmt)
+        target = self._waveform_root() / name
+        write_waveform(wf, target, fmt)
+        entry = {
+            "id": name,
+            "file": name,
+            "channel": wf.channel,
+            "mode": wf.mode,
+            "format": fmt,
+            "points": len(wf),
+            "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "xincrement": wf.preamble.xincrement,
+            **(extra or {}),
+        }
+        self._write_index([*self._read_index(), entry])
+        return {"id": name, "file": name, "path": str(target), "saved": True}
+
+    @staticmethod
+    def _channels_from(payload: dict[str, Any]) -> list[str]:
+        """Accept either ``channels=[...]`` or a legacy single ``channel``."""
+        raw = payload.get("channels")
+        if isinstance(raw, list):
+            channels = [str(c).strip() for c in raw if str(c).strip()]
+        elif isinstance(raw, str):
+            channels = [c.strip() for c in raw.split(",") if c.strip()]
+        else:
+            channels = []
+        if not channels and payload.get("channel"):
+            channels = [str(payload["channel"])]
+        return channels
+
+    def waveform_preview(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Live NORMal-mode waveform(s) for the browser canvas (not persisted)."""
+        request = {"mode": "NORMal", **payload}
+        channels = self._channels_from(request)
+        if len(channels) > 1:
+            series = [
+                waveform_payload(self._acquire_waveform({**request, "channel": ch}), source="live", snapshot="")
+                for ch in channels
+            ]
+            return {
+                "ok": True, "multi": True, "channels": channels, "series": series,
+                "points": series[0]["points"], "mode": series[0]["mode"], "source": "live",
+            }
+        wf = self._acquire_waveform(request)
+        return waveform_payload(wf, source="live", snapshot="")
+
+    def waveform_snapshot(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Read waveform(s) now and persist them according to [storage]."""
+        channels = self._channels_from(payload)
+        if len(channels) > 1:
+            series = []
+            for ch in channels:
+                wf = self._acquire_waveform({**payload, "channel": ch})
+                series.append(waveform_payload(wf, source="snapshot", **self._save_waveform(wf)))
+            return {
+                "ok": True, "multi": True, "channels": channels, "series": series,
+                "points": series[0]["points"], "mode": series[0]["mode"], "source": "snapshot",
+            }
+        wf = self._acquire_waveform(payload)
+        return waveform_payload(wf, source="snapshot", **self._save_waveform(wf))
+
+    def external_stop(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Freeze acquisition on an external signal and snapshot the memory.
+
+        Any third-party program can call ``POST /api/v1/external/stop``.
+        The scope is left in STOP so the operator can inspect the exact
+        moment; the waveform is read in RAW mode from device memory.
+        """
+        with self.lock:
+            transport = self._require_transport()
+            transport.write(":STOP")
+            time.sleep(0.15)
+        request = {"mode": "RAW", **payload}
+        channels = self._channels_from(request)
+        stopped_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        extra = {"stopped_at": stopped_at, "event": "external_stop"}
+
+        if len(channels) > 1:
+            series = []
+            for ch in channels:
+                wf = self._acquire_waveform({**request, "channel": ch})
+                series.append(
+                    waveform_payload(
+                        wf, source="external_stop", scope_stopped=True,
+                        stopped_at=stopped_at, **self._save_waveform(wf, extra),
+                    )
+                )
+            first = series[0]
+            return {
+                "ok": True, "multi": True, "channels": channels, "series": series,
+                "source": "external_stop", "scope_stopped": True, "stopped_at": stopped_at,
+                "mode": "RAW", "channel": first["channel"], "points": first["points"],
+                "times": first["times"], "voltages": first["voltages"],
+                "preamble": first["preamble"], "file": first["file"], "path": first["path"],
+            }
+
+        wf = self._acquire_waveform(request)
+        return waveform_payload(
+            wf,
+            source="external_stop",
+            scope_stopped=True,
+            stopped_at=stopped_at,
+            **self._save_waveform(wf, extra),
+        )
+
+    def list_snapshots(self) -> dict[str, Any]:
+        entries = self._read_index()
+        return {"ok": True, "count": len(entries), "snapshots": entries}
+
+    def load_snapshot(self, name: str) -> dict[str, Any]:
+        root = self._waveform_root()
+        target = self._resolve_in(root, name)
+        wf = read_waveform_file(target)
+        return waveform_payload(wf, source="snapshot", id=name, file=name, path=str(target), saved=True)
+
+    def save_cursor_sample(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Persist the sample currently under the cursor in the web viewer."""
+        fmt = self.config.storage.format.lower()
+        name = f"samples_{time.strftime('%Y%m%d')}.{fmt}"
+        target = self._sample_root() / name
+        record = {
+            "index": int(payload.get("index", 0)),
+            "time_s": f"{float(payload.get('time_s', 0.0)):.12g}",
+            "voltage_v": f"{float(payload.get('voltage_v', 0.0)):.9g}",
+            "channel": str(payload.get("channel", "")),
+            "snapshot": str(payload.get("snapshot", "")),
+            "note": str(payload.get("note", "")),
+            "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        }
+        append_sample_record(target, fmt, record)
+        return {"ok": True, "file": name, "path": str(target), "sample": record}
+
     # ----- files ------------------------------------------------------
     def _root(self) -> Path:
         return Path(self.config.http.output_root).resolve()
@@ -372,7 +582,7 @@ CONSOLE_HTML = """<!doctype html>
  h1{font-size:15px;margin:0;font-weight:600}
  .dot{width:9px;height:9px;border-radius:50%;background:#8b949e}
  .dot.on{background:#3fb950}
- main{display:grid;grid-template-columns:minmax(520px,1fr) 330px;gap:14px;padding:14px}
+ main{display:grid;grid-template-columns:minmax(560px,1fr) 330px;gap:14px;padding:14px}
  .card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px}
  .card h2{font-size:13px;margin:0 0 10px;color:#8b949e;font-weight:600;text-transform:uppercase;letter-spacing:.4px}
  img{width:100%;border-radius:6px;background:#000;display:block}
@@ -383,14 +593,58 @@ CONSOLE_HTML = """<!doctype html>
  button{margin-top:8px;width:100%;padding:7px;border-radius:5px;border:1px solid #30363d;background:#21262d;color:#e6edf3;font-size:12px;cursor:pointer}
  button:hover{background:#30363d}
  button.primary{background:#1f6feb;border-color:#1f6feb}
+ button.warn{background:#9e3b2e;border-color:#9e3b2e}
+ button.sel{background:#1f6feb;border-color:#1f6feb}
  pre{font-size:11px;background:#0d1117;padding:8px;border-radius:5px;overflow:auto;max-height:150px;margin:8px 0 0;color:#7ee787}
+ .tabs{display:flex;gap:6px;margin-bottom:10px}
+ .tabs button{margin:0}
+ canvas{width:100%;height:380px;background:#0d1117;border:1px solid #30363d;border-radius:6px;display:block;touch-action:none}
+ .readout{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#7ee787;background:#0d1117;padding:7px 9px;border-radius:5px;margin-top:8px}
+ .hint{font-size:11px;color:#8b949e;margin-top:6px}
+ .snaps{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px}
+ .snaps button{width:auto;margin:0;font-size:11px;padding:4px 7px}
+ .chbox{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:12px}
+ .chbox label{margin:0;white-space:nowrap;color:#e6edf3}
+ .chbox input{width:auto}
 </style></head><body>
 <header><span class="dot" id="dot"></span><h1>DHO924S 控制台</h1>
 <span id="idn" style="font-size:12px;color:#8b949e"></span></header>
 <main>
  <div>
-  <div class="card"><h2>屏幕预览</h2><img id="preview" alt="preview">
-   <button class="primary" onclick="refresh()">刷新预览</button></div>
+  <div class="card"><h2>屏幕预览 / 波形数据</h2>
+   <div class="tabs"><button id="tabShot" class="sel" onclick="switchTab('shot')">屏幕截图</button><button id="tabWave" onclick="switchTab('wave')">波形数据</button></div>
+   <div id="shotPane"><img id="preview" alt="preview">
+    <button class="primary" onclick="refresh()">刷新预览</button></div>
+   <div id="wavePane" style="display:none">
+    <div class="chbox" id="chPick">
+     <label><input type="checkbox" id="ch1" checked> CH1（黄）</label>
+     <label><input type="checkbox" id="ch2"> CH2（蓝）</label>
+     <label><input type="checkbox" id="ch3"> CH3（紫）</label>
+     <label><input type="checkbox" id="ch4"> CH4（青）</label>
+     <label><input type="checkbox" id="chm1"> MATH1</label>
+    </div>
+    <div class="row">
+     <input id="wvPoints" type="number" value="4000" min="100" max="50000" title="NORMal 预览点数">
+     <button onclick="loadWavePreview()">读取当前波形</button>
+     <button onclick="resumeRun()">恢复采集 RUN</button>
+    </div>
+    <canvas id="waveCanvas" tabindex="0"></canvas>
+    <div class="readout" id="wvReadout">未加载波形。点击「读取当前波形」或「外部停止并快照」。</div>
+    <div class="hint">鼠标拖动平移 · 滚轮缩放 · 方向键移动光标 · Shift+方向键单步 · +/- 缩放 · Home/End 跳到两端</div>
+    <div class="row">
+     <button class="warn" onclick="waveExternalStop()">外部停止并快照</button>
+     <button onclick="waveSnapshot()">保存当前波形</button>
+     <button onclick="saveCursorSample()">保存光标采样点</button>
+    </div>
+    <div class="row">
+     <button onclick="wavePan(-0.25)">← 前移</button><button onclick="wavePan(0.25)">后移 →</button>
+     <button onclick="waveZoomFactor(0.6)">放大</button><button onclick="waveZoomFactor(1.6)">缩小</button>
+     <button onclick="waveReset()">复位</button>
+    </div>
+    <div class="snaps" id="snapList"></div>
+    <pre id="wvMsg"></pre>
+   </div>
+  </div>
  </div>
  <div>
   <div class="card"><h2>触发设置</h2>
@@ -412,31 +666,180 @@ CONSOLE_HTML = """<!doctype html>
  </div>
 </main>
 <script>
-const out=(id,v)=>document.getElementById(id).textContent=JSON.stringify(v,null,1);
+const out=(id,v)=>document.getElementById(id).textContent=typeof v==='string'?v:JSON.stringify(v,null,1);
 async function j(url,opt){const r=await fetch(url,opt);return r.json();}
-async function refresh(){document.getElementById('preview').src='/api/v1/capture/preview?t='+Date.now();}
+const post=(url,body)=>j(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
+let currentTab='shot',WAVE=null,cursor=0,view={a:0,b:0},drag=null;
+const canvas=document.getElementById('waveCanvas'),ctx=canvas.getContext('2d');
+function switchTab(t){
+ currentTab=t;
+ document.getElementById('shotPane').style.display=t==='shot'?'':'none';
+ document.getElementById('wavePane').style.display=t==='wave'?'':'none';
+ document.getElementById('tabShot').className=t==='shot'?'sel':'';
+ document.getElementById('tabWave').className=t==='wave'?'sel':'';
+ if(t==='wave'){fitCanvas();drawWave();refreshSnaps();}
+}
+function refresh(){document.getElementById('preview').src='/api/v1/capture/preview?t='+Date.now();}
+function fitCanvas(){canvas.width=canvas.clientWidth||900;canvas.height=380;}
+function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
+function fmtTime(s){
+ const a=Math.abs(s);
+ if(a<1e-6)return (s*1e9).toFixed(2)+' ns';
+ if(a<1e-3)return (s*1e6).toFixed(2)+' us';
+ if(a<1)return (s*1e3).toFixed(3)+' ms';
+ return s.toFixed(6)+' s';
+}
+const COLORS=['#58a6ff','#f0883e','#3fb950','#d2a8ff','#79c0ff','#ff7b72'];
+function selectedChannels(){
+ const map=[['ch1','CHANnel1'],['ch2','CHANnel2'],['ch3','CHANnel3'],['ch4','CHANnel4'],['chm1','MATH1']];
+ const ch=map.filter(p=>document.getElementById(p[0]).checked).map(p=>p[1]);
+ return ch.length?ch:['CHANnel1'];
+}
+function seriesList(){return WAVE&&WAVE.multi&&WAVE.series?WAVE.series:[WAVE];}
+function setWave(data){
+ let normalized=data;
+ if(data.multi&&data.series&&data.series.length){
+  const first=data.series[0];
+  normalized={...data,points:first.points,times:first.times,voltages:first.voltages,preamble:first.preamble};
+ }
+ WAVE=normalized;cursor=Math.floor(normalized.points/2);view={a:0,b:normalized.points-1};
+ fitCanvas();drawWave();updateReadout();
+}
+function drawWave(){
+ const w=canvas.width,h=canvas.height;
+ ctx.fillStyle='#0d1117';ctx.fillRect(0,0,w,h);
+ if(!WAVE||!WAVE.points){ctx.fillStyle='#8b949e';ctx.font='13px sans-serif';ctx.fillText('等待波形数据…',20,30);return;}
+ const series=seriesList(),t=WAVE.times,n=WAVE.points;
+ const a=clamp(Math.floor(view.a),0,n-1),b=clamp(Math.ceil(view.b),a+1,n-1);
+ let lo=Infinity,hi=-Infinity;
+ const step=Math.max(1,Math.floor((b-a)/4000));
+ for(const s of series){const vv=s.voltages;for(let i=a;i<=b;i+=step){if(vv[i]<lo)lo=vv[i];if(vv[i]>hi)hi=vv[i];}}
+ if(hi-lo<1e-9){hi+=1e-3;lo-=1e-3;}
+ const pad=(hi-lo)*0.08;lo-=pad;hi+=pad;
+ const y=val=>h-(val-lo)/(hi-lo)*h;
+ ctx.strokeStyle='#21262d';ctx.lineWidth=1;
+ for(let g=1;g<8;g++){const gy=Math.round(h*g/8)+0.5;ctx.beginPath();ctx.moveTo(0,gy);ctx.lineTo(w,gy);ctx.stroke();}
+ for(let g=1;g<10;g++){const gx=Math.round(w*g/10)+0.5;ctx.beginPath();ctx.moveTo(gx,0);ctx.lineTo(gx,h);ctx.stroke();}
+ series.forEach((s,si)=>{
+  const vv=s.voltages;
+  ctx.strokeStyle=COLORS[si%COLORS.length];ctx.lineWidth=1.2;ctx.beginPath();
+  for(let x=0;x<w;x++){
+   const i0=a+Math.floor(x/w*(b-a+1)),i1=Math.min(b,a+Math.floor((x+1)/w*(b-a+1))-1);
+   let mn=Infinity,mx=-Infinity;
+   for(let i=i0;i<=i1;i++){if(vv[i]<mn)mn=vv[i];if(vv[i]>mx)mx=vv[i];}
+   if(mn===Infinity)continue;
+   ctx.moveTo(x+0.5,y(mn));ctx.lineTo(x+0.5,y(mx));
+  }
+  ctx.stroke();
+ });
+ const cx=Math.round((cursor-a)/(b-a)*w)+0.5;
+ ctx.strokeStyle='#e6edf3';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(cx,0);ctx.lineTo(cx,h);ctx.stroke();
+ ctx.fillStyle='#8b949e';ctx.font='11px ui-monospace,monospace';
+ ctx.fillText(fmtTime(t[a]),6,h-6);ctx.fillText(fmtTime(t[b]),w-92,h-6);
+ ctx.fillText(hi.toFixed(3)+' V',6,14);ctx.fillText(lo.toFixed(3)+' V',6,h-26);
+ ctx.font='12px sans-serif';
+ series.forEach((s,si)=>{ctx.fillStyle=COLORS[si%COLORS.length];ctx.fillText(s.channel.replace('CHANnel','CH'),w-90,16+si*15);});
+}
+function updateReadout(){
+ if(!WAVE)return;
+ const i=clamp(cursor,0,WAVE.points-1);
+ const vals=seriesList().map(s=>s.channel.replace('CHANnel','CH')+'='+s.voltages[i].toFixed(5)+'V').join('   ');
+ document.getElementById('wvReadout').textContent='索引 '+i+'/'+WAVE.points+'    时间 '+fmtTime(WAVE.times[i])+'    间隔 '+fmtTime(WAVE.preamble.xincrement)+'    '+vals;
+}
+function drawBoth(){drawWave();updateReadout();}
+function idxAt(e){const r=canvas.getBoundingClientRect();return clamp(Math.round(view.a+(e.clientX-r.left)/r.width*(view.b-view.a)),0,WAVE.points-1);}
+canvas.addEventListener('mousedown',e=>{if(!WAVE)return;drag={x:e.clientX,a:view.a,b:view.b};canvas.focus();});
+canvas.addEventListener('mouseup',()=>drag=null);
+canvas.addEventListener('mouseleave',()=>drag=null);
+canvas.addEventListener('mousemove',e=>{
+ if(!WAVE)return;
+ if(drag){const span=drag.b-drag.a,shift=Math.round((e.clientX-drag.x)/(canvas.clientWidth||900)*span);
+  const a=clamp(drag.a-shift,0,WAVE.points-1),b=clamp(drag.b-shift,1,WAVE.points-1);
+  view={a:Math.min(a,b-1),b:Math.max(b,a+1)};}
+ cursor=idxAt(e);drawBoth();
+});
+canvas.addEventListener('wheel',e=>{
+ if(!WAVE)return;e.preventDefault();zoomAt(idxAt(e),e.deltaY>0?1.25:0.8);
+},{passive:false});
+canvas.addEventListener('keydown',e=>{
+ if(!WAVE)return;
+ const step=e.shiftKey?1:Math.max(1,Math.round((view.b-view.a)*0.1));
+ if(e.key==='ArrowLeft')cursor=clamp(cursor-step,0,WAVE.points-1);
+ else if(e.key==='ArrowRight')cursor=clamp(cursor+step,0,WAVE.points-1);
+ else if(e.key==='+'||e.key==='=')zoomAt(cursor,0.6);
+ else if(e.key==='-')zoomAt(cursor,1.6);
+ else if(e.key==='Home'){view={a:0,b:WAVE.points-1};cursor=0;}
+ else if(e.key==='End'){view={a:0,b:WAVE.points-1};cursor=WAVE.points-1;}
+ else return;
+ e.preventDefault();
+ if(cursor<view.a||cursor>view.b){const span=view.b-view.a;const a=clamp(cursor-Math.round(span/2),0,WAVE.points-1-span);view={a,b:a+span};}
+ drawBoth();
+});
+function zoomAt(idx,factor){
+ const n=WAVE.points,span=clamp(Math.round((view.b-view.a)*factor),8,n-1);
+ let a=clamp(Math.round(idx-span/2),0,n-1-span);view={a,b:a+span};drawBoth();
+}
+function waveZoomFactor(f){if(WAVE)zoomAt(cursor,f);}
+function wavePan(frac){if(!WAVE)return;const span=view.b-view.a,shift=Math.round(span*frac);
+ const a=clamp(view.a+shift,0,WAVE.points-1-span);view={a,b:a+span};drawBoth();}
+function waveReset(){if(!WAVE)return;view={a:0,b:WAVE.points-1};cursor=Math.floor(WAVE.points/2);drawBoth();}
+async function resumeRun(){out('wvMsg',await post('/api/v1/trigger/run'));}
+async function loadWavePreview(){
+ out('wvMsg','读取中…');
+ const ch=selectedChannels();
+ const query=ch.map(c=>'channels='+encodeURIComponent(c)).join('&')+'&points='+document.getElementById('wvPoints').value;
+ const d=await j('/api/v1/waveform/preview?'+query);
+ if(!d.ok){out('wvMsg',d);return;}
+ setWave(d);out('wvMsg',{channels:d.channels||[d.channel],points:d.points,mode:d.mode});
+}
+async function waveExternalStop(){
+ out('wvMsg','已发送停止信号，正在读取 RAW 内存…');
+ const d=await post('/api/v1/external/stop',{channels:selectedChannels()});
+ if(!d.ok){out('wvMsg',d);return;}
+ setWave(d);out('wvMsg',{channels:d.channels||[d.channel],files:(d.series||[d]).map(s=>s.file),points:d.points,stopped_at:d.stopped_at,scope_stopped:d.scope_stopped});refreshSnaps();
+}
+async function waveSnapshot(){
+ out('wvMsg','读取并保存中…');
+ const d=await post('/api/v1/waveform/snapshot',{channels:selectedChannels(),points:parseInt(document.getElementById('wvPoints').value)});
+ if(!d.ok){out('wvMsg',d);return;}
+ setWave(d);out('wvMsg',{channels:d.channels||[d.channel],files:(d.series||[d]).map(s=>s.file),points:d.points});refreshSnaps();
+}
+async function saveCursorSample(){
+ if(!WAVE)return;
+ const items=seriesList().map(s=>({index:cursor,time_s:WAVE.times[cursor],voltage_v:s.voltages[cursor],channel:s.channel,snapshot:s.file||'',note:''}));
+ const results=[];
+ for(const item of items)results.push(await post('/api/v1/waveform/sample',item));
+ out('wvMsg',results);
+}
+async function refreshSnaps(){
+ const box=document.getElementById('snapList');
+ try{const d=await j('/api/v1/waveform/snapshots');
+  box.innerHTML='';d.snapshots.slice(-10).reverse().forEach(s=>{
+   const b=document.createElement('button');b.textContent=s.file+' ('+s.points+')';
+   b.onclick=()=>j('/api/v1/waveform/snapshots/'+encodeURIComponent(s.file)).then(x=>{if(x.ok){setWave(x);out('wvMsg',{loaded:s.file,path:x.path});}});
+   box.appendChild(b);});
+ }catch(e){}
+}
 async function setTrigger(){
- out('trigOut',await j('/api/v1/trigger',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({source:source.value,slope:slope.value,level:parseFloat(level.value),sweep:sweep.value})}));}
-async function fire(){out('trigOut',await j('/api/v1/trigger/fire',{method:'POST'}));}
+ out('trigOut',await post('/api/v1/trigger',{source:document.getElementById('source').value,slope:document.getElementById('slope').value,level:parseFloat(document.getElementById('level').value),sweep:document.getElementById('sweep').value}));}
+async function fire(){out('trigOut',await post('/api/v1/trigger/fire'));}
 async function waitTrigger(){
  out('trigOut','等待中...');
- out('trigOut',await j('/api/v1/trigger/wait',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({source:source.value,slope:slope.value,level:parseFloat(level.value),
-  sweep:'SINGle',timeout_ms:10000})}));refresh();}
+ out('trigOut',await post('/api/v1/trigger/wait',{source:document.getElementById('source').value,slope:document.getElementById('slope').value,level:parseFloat(document.getElementById('level').value),sweep:'SINGle',timeout_ms:10000}));refresh();}
 async function startRec(){
- out('recOut',await j('/api/v1/record/screen/start',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({interval_ms:parseInt(interval.value),duration_s:parseFloat(duration.value)})}));}
-async function stopRec(){out('recOut',await j('/api/v1/record/screen/stop',{method:'POST'}));}
+ out('recOut',await post('/api/v1/record/screen/start',{interval_ms:parseInt(document.getElementById('interval').value),duration_s:parseFloat(document.getElementById('duration').value)}));}
+async function stopRec(){out('recOut',await post('/api/v1/record/screen/stop'));}
 async function tick(){
  try{const s=await j('/api/v1/scope');
   document.getElementById('dot').className='dot'+(s.connected?' on':'');
   document.getElementById('idn').textContent=s.idn||s.error||'未连接';
-  if(!document.hidden)document.getElementById('preview').src='/api/v1/capture/preview?t='+Date.now();
+  if(currentTab==='shot'&&!document.hidden)refresh();
  }catch(e){}
 }
 setInterval(tick,3000);tick();
 j('/api/v1/files').then(f=>out('files',f.files.slice(-12))).catch(()=>{});
+refreshSnaps();
+window.addEventListener('resize',()=>{if(currentTab==='wave'){drawWave();}});
 </script></body></html>
 """
 
@@ -500,12 +903,25 @@ class Handler(BaseHTTPRequestHandler):
 
     # ----- routing ----------------------------------------------------
     def do_GET(self) -> None:  # noqa: N802
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
         if path == "/":
             self._send(200, CONSOLE_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
         if path == "/health":
             self._json(200, {"ok": True, "connected": self.service.state.connected})
+            return
+        if path == "/api/v1/waveform/preview":
+            payload = {k: (v if k == "channels" else v[0]) for k, v in query.items()}
+            self._guard(lambda: self.service.waveform_preview(payload))
+            return
+        if path == "/api/v1/waveform/snapshots":
+            self._guard(lambda: self.service.list_snapshots())
+            return
+        if path.startswith("/api/v1/waveform/snapshots/"):
+            name = path[len("/api/v1/waveform/snapshots/"):]
+            self._guard(lambda: self.service.load_snapshot(name))
             return
         if path == "/api/v1/scope":
             self._json(200, {"ok": True, **self.service.scope_info()})
@@ -551,11 +967,16 @@ class Handler(BaseHTTPRequestHandler):
             ),
             "/api/v1/trigger": self.service.set_trigger,
             "/api/v1/trigger/fire": lambda b: self.service.fire_trigger(),
+            "/api/v1/trigger/run": lambda b: self.service.set_running(True),
+            "/api/v1/trigger/stop": lambda b: self.service.set_running(False),
             "/api/v1/trigger/wait": self.service.wait_and_capture,
             "/api/v1/record/screen/start": self.service.start_screen_recording,
             "/api/v1/record/screen/stop": lambda b: self.service.stop_screen_recording(),
             "/api/v1/record/waveform/start": self.service.start_waveform_recording,
             "/api/v1/record/waveform/stop": lambda b: self.service.stop_waveform_recording(),
+            "/api/v1/external/stop": self.service.external_stop,
+            "/api/v1/waveform/snapshot": self.service.waveform_snapshot,
+            "/api/v1/waveform/sample": self.service.save_cursor_sample,
         }
         handler = routes.get(path)
         if handler is None:

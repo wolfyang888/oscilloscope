@@ -84,13 +84,15 @@ class Decoder(srd.Decoder):
 
 ---
 
-## 3. 关键约束：你的设备没有逻辑通道
+## 3. 关键约束与重要修正
 
-libsigrokdecode 的解码器声明 `inputs = ['logic']`，输入必须是**数字逻辑通道 + 采样率**。DHO924S 是 4 通道模拟示波器，不是 MSO，没有数字逻辑输入。因此：
+> **2026-12-09 修正**：本节早期版本称"DHO924S 没有数字通道"，这是**错误的**。经核对 `DHO900_DataSheet_ZH.pdf` p.4/p.9 与编程手册 p.393，DHO924S **标配 16 路数字通道 D0~D15**（需选购 PLA2216 逻辑探头，数字通道采样率 625 MSa/s），`:WAVeform:SOURce` 明确支持 D0~D15。详见 `doc/waveform_kline_analysis.md` §1.4。
 
-- 不能直接把 DHO924S 的 `.WAV` 屏幕截图或模拟波形喂给解码器；
-- 解码器"从Analog波形判决出0/1"这一步需要你自己做（这正是逻辑分析仪硬件干的活）；
-- 且当前工程阶段 7（波形读取 `:WAVeform:DATA?`）尚未实现，所有路径都以它为前置。
+libsigrokdecode 的解码器声明 `inputs = ['logic']`，输入必须是**数字逻辑通道 + 采样率**。因此：
+
+- **有 PLA2216 探头时**：可直接用 `:WAV:SOUR D0` + `:WAV:DATA?` 读出数字电平，转 VCD 后交给 sigrok 解码器——本设备本身就是 MSO，不需要额外逻辑分析仪。
+- **没有探头时**：D0~D15 无物理输入，只能从模拟通道软件判决 0/1（路径 C），或走路径 B 的模拟→数字转换层。
+- 当前工程阶段 7（波形读取 `:WAVeform:DATA?`）核心逻辑已实现于 `src/dho_capture/waveform.py`（78 测试通过），CLI 接入仍待完成。
 
 ---
 
@@ -165,23 +167,32 @@ def decode_uart(voltage, samplerate, baudrate=115200, threshold_v=1.65):
 - 缺点：覆盖面窄（自己写 4 种 ≈ 几百行），要自行处理噪声、采样点漂移、帧错误。
 - 建议：先做 UART + PWM + I²C 三种；验证方法是用 sigrok 的样例数据或已知激励交叉比对。
 
-### 路径 D：外接逻辑分析仪 —— 信号质量最佳，完整享受 131 个解码器
+### 路径 D：用本机 D0~D15 数字通道（首选）—— 无需外接设备
 
-用一台 sigrok 支持的 LA（如 fx2lafw 类、Saleae）采数字总线，DHO924S 只负责模拟观测；PC 上两路数据独立采集、时间上靠共同触发事件对齐。
+**修正**：DHO924S 标配 16 路数字通道，购置 PLA2216 探头即可直接用。用 `:LA:ENABle ON` 开启，`:WAV:SOUR D0` 选通道，`:WAV:DATA?` 读数字波形，转成 VCD 后交给 sigrok-cli。
 
-- 优点：数字信号由硬件判决，时序准确；131 个解码器开箱即用；PulseView 可直接看波形+解码叠加。
-- 缺点：多一台设备；两路数据的同步需要额外设计（共享触发信号或统一时间戳）。
-- 与本工程结合：可作为可选的 `logic_source` 配置项，走 sigrok-cli subprocess；示波器仍由本工程独占控制。
+```scpi
+:LA:ENABle ON
+:WAV:SOUR D0
+:WAV:MODE RAW
+:WAV:FORM BYTE
+:WAV:DATA?
+```
+
+- 优点：数字信号由示波器硬件判决（625 MSa/s），时序准确；完整享受 131 个解码器；模拟与数字通道时间天然对齐，无需额外同步设计。
+- 缺点：需选购 PLA2216 逻辑探头。
+- 备选：若确实需要多台设备联合观测，才考虑外接 sigrok 支持的 LA（fx2lafw / Saleae），此时两路数据需靠共享触发信号对齐。
 
 ---
 
 ## 5. 建议
 
-1. **先做阶段 7**（`:WAVeform:DATA?` 波形读取与 CSV 导出），它是所有解码路径的前置。
-2. **主线走路径 C**：在 `protocol/` 里实现 UART / PWM / I²C，输出 `Frame` 列表，复用到 HTTP `/api/v1/waveform/export` 和 Web 预览。
-3. **路径 B 作为验证工具**：用 `sigrok-cli -i capture.vcd -P uart` 的结果当 golden reference，校验你自己写的解码器是否正确。
-4. **只有当你确实需要 CAN / JTAG / SWD / 红外这类复杂协议时**，再走路径 D 添置逻辑分析仪——这些协议靠示波器模拟通道软件判决很难做对。
-5. **许可边界**：`libsigrokdecode` 及其解码器是 GPLv3+。复制解码器源码进工程 = GPL 传染；subprocess 调用 sigrok-cli = 独立进程，风险低。工程目前还没有 LICENSE，建议在引入任何 sigrok 代码**之前**先定好许可策略。
+1. **阶段 7 核心已完成**：`src/dho_capture/waveform.py` 实现 `:WAVeform:DATA?` 读取与 CSV 导出，待接入 CLI。
+2. **需要协议分析就买 PLA2216，走路径 D**：本机 D0~D15 数字通道是最佳数据源，无需外接设备。
+3. **无探头时走路径 C**：在 `protocol/` 里实现 UART / PWM / I²C，输出 `Frame` 列表，复用到 HTTP `/api/v1/waveform/export` 和 Web 预览。
+4. **路径 B 作为验证工具**：用 `sigrok-cli -i capture.vcd -P uart` 的结果当 golden reference，校验自写解码器。
+5. **探索 `:BUS<n>:DATA?`**：示波器内置总线解码，可直接读事件表，可能比软件解码更省事。
+6. **许可边界**：`libsigrokdecode` 及其解码器是 GPLv3+。复制解码器源码进工程 = GPL 传染；subprocess 调用 sigrok-cli = 独立进程，风险低。工程目前还没有 LICENSE，建议在引入任何 sigrok 代码**之前**先定好许可策略。
 
 ---
 

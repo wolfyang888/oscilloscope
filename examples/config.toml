@@ -41,6 +41,13 @@ channel = "CHANnel1"
 mode = "NORMal"
 format = "WORD"
 
+[storage]
+waveform_dir = "captures/waveforms"   # 波形快照目录
+sample_dir = "captures/samples"       # 光标采样点目录
+format = "csv"                        # csv | json | tsv
+snapshot_points = 20000               # 外部停止时 RAW 读取点数
+preview_points = 4000                 # NORMal 预览点数
+
 [http]
 enable = true
 host = "127.0.0.1"

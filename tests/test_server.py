@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from dho_capture.config import Config, HttpConfig
+from dho_capture.config import Config, HttpConfig, StorageConfig
 from dho_capture.errors import DhoCaptureError
 from dho_capture.server import ScopeService
 
@@ -13,7 +13,14 @@ from fake_transport import FakeScope
 
 def _service(tmp_path, scope: FakeScope | None = None) -> ScopeService:
     scope = scope or FakeScope()
-    config = Config(http=HttpConfig(output_root=str(tmp_path)))
+    config = Config(
+        http=HttpConfig(output_root=str(tmp_path)),
+        storage=StorageConfig(
+            waveform_dir=str(tmp_path / "waveforms"),
+            sample_dir=str(tmp_path / "samples"),
+            format="csv",
+        ),
+    )
     service = ScopeService(lambda: (scope, "FAKE::SCOPE::INSTR"), config)
     service.connect()
     return service
@@ -86,3 +93,70 @@ def test_recording_lifecycle(tmp_path):
     status = service.recording_status()
     assert status["running"] is False
     assert status["frames"] >= 1
+
+
+def test_waveform_preview_reads_samples(tmp_path):
+    scope = FakeScope()
+    service = _service(tmp_path, scope)
+    data = service.waveform_preview({"channel": "CHANnel2", "points": 200})
+    assert data["ok"] is True
+    assert data["points"] == 200
+    assert len(data["voltages"]) == 200
+    assert len(data["times"]) == 200
+    assert scope.wrote(":WAVeform:SOURce CHANnel2")
+    assert scope.wrote(":WAVeform:MODE NORMal")
+
+
+def test_external_stop_freezes_and_saves_raw_snapshot(tmp_path):
+    scope = FakeScope()
+    service = _service(tmp_path, scope)
+    data = service.external_stop({"channel": "CHANnel1"})
+    assert scope.wrote(":STOP")
+    assert data["ok"] is True
+    assert data["scope_stopped"] is True
+    assert data["mode"] == "RAW"
+    assert data["saved"] is True
+    assert (tmp_path / "waveforms" / data["file"]).exists()
+    assert service.list_snapshots()["count"] == 1
+
+
+def test_snapshot_roundtrip(tmp_path):
+    service = _service(tmp_path)
+    saved = service.external_stop({"channel": "CHANnel1"})
+    loaded = service.load_snapshot(saved["file"])
+    assert loaded["points"] == saved["points"]
+    assert loaded["voltages"][:3] == saved["voltages"][:3]
+    assert loaded["file"] == saved["file"]
+
+
+def test_waveform_preview_multiple_channels(tmp_path):
+    scope = FakeScope()
+    service = _service(tmp_path, scope)
+    data = service.waveform_preview({"channels": ["CHANnel1", "CHANnel2"], "points": 100})
+    assert data["ok"] is True
+    assert data["multi"] is True
+    assert [s["channel"] for s in data["series"]] == ["CHANnel1", "CHANnel2"]
+    assert all(s["points"] == 100 for s in data["series"])
+    assert scope.wrote(":WAVeform:SOURce CHANnel1")
+    assert scope.wrote(":WAVeform:SOURce CHANnel2")
+
+
+def test_external_stop_saves_each_channel(tmp_path):
+    service = _service(tmp_path)
+    data = service.external_stop({"channels": ["CHANnel1", "CHANnel2"]})
+    assert data["multi"] is True
+    assert len(data["series"]) == 2
+    for series in data["series"]:
+        assert (tmp_path / "waveforms" / series["file"]).exists()
+    assert service.list_snapshots()["count"] == 2
+
+
+def test_cursor_sample_saved_to_configured_dir(tmp_path):
+    service = _service(tmp_path)
+    result = service.save_cursor_sample(
+        {"index": 12, "time_s": -0.000012, "voltage_v": 1.2345, "channel": "CHANnel1", "snapshot": "wave.csv"}
+    )
+    assert result["ok"] is True
+    target = tmp_path / "samples" / result["file"]
+    assert target.exists()
+    assert "voltage_v" in target.read_text(encoding="utf-8")

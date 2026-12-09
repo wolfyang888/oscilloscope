@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from dho_capture.utils.ieee488 import build_binary_block
@@ -20,6 +21,7 @@ _DEFAULT_STATE = {
     ":RECORD:WRECORD:FMAX?": "30",
     ":RECORD:WRECORD:FINTERVAL?": "1.000000E-8",
     ":RECORD:WRECORD:OPERATE?": "STOP",
+    ":WAVEFORM:PREAMBLE?": "1,2,1000,1,1.000000E-8,0,0,1.000000E-3,0,32768",
 }
 
 
@@ -35,6 +37,7 @@ class FakeScope:
         self.status_queue: list[str] = []
         self.streams: list[bytes] = []
         self.closed = False
+        self.waveform_points = 1000
 
     # ----- lifecycle --------------------------------------------------
     def connect(self, resource: str = "") -> None:  # pragma: no cover - trivial
@@ -59,6 +62,8 @@ class FakeScope:
         elif upper == ":SINGLE":
             self.state[":TRIGGER:SWEEP?"] = "SING"
             self.state[":TRIGGER:STATUS?"] = "WAIT"
+        elif upper.startswith(":WAVEFORM:POINTS "):
+            self.waveform_points = int(cmd.split(maxsplit=1)[1])
 
     def query(self, cmd: str, *, strip: bool = True) -> str:
         upper = " ".join(cmd.strip().upper().split())
@@ -76,6 +81,13 @@ class FakeScope:
     def query_binary(self, cmd: str) -> bytes:
         if self.streams:
             return self.streams.pop(0)
+        if "WAVEFORM:DATA" in cmd.upper():
+            codes = [
+                int(32768 + 1000 * math.sin(i / 20))
+                for i in range(self.waveform_points)
+            ]
+            payload = b"".join(c.to_bytes(2, "little") for c in codes)
+            return build_binary_block(payload)
         return build_binary_block(PNG_BYTES)
 
     # ----- helpers ----------------------------------------------------

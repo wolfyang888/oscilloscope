@@ -63,6 +63,17 @@ class HttpConfig:
 
 
 @dataclass
+class StorageConfig:
+    """Local storage for waveform snapshots and cursor-selected samples."""
+
+    waveform_dir: str = "captures/waveforms"
+    sample_dir: str = "captures/samples"
+    format: str = "csv"          # csv | json | tsv
+    snapshot_points: int = 20000  # RAW points fetched on external stop
+    preview_points: int = 4000    # NORMal points fetched for the live preview
+
+
+@dataclass
 class WebuiConfig:
     enable: bool = True
     route: str = "/"
@@ -90,6 +101,7 @@ class Config:
     record_screen: RecordScreenConfig = field(default_factory=RecordScreenConfig)
     record_waveform: RecordWaveformConfig = field(default_factory=RecordWaveformConfig)
     waveform: WaveformConfig = field(default_factory=WaveformConfig)
+    storage: StorageConfig = field(default_factory=StorageConfig)
     http: HttpConfig = field(default_factory=HttpConfig)
     webui: WebuiConfig = field(default_factory=WebuiConfig)
     serial: SerialConfig = field(default_factory=SerialConfig)
@@ -133,6 +145,10 @@ def load_config(path: str | Path) -> Config:
         rules.append(SerialRule(**entry))
     serial_data["rules"] = rules
 
+    storage = _build(StorageConfig, section("storage"), "storage")
+    if storage.format.lower() not in ("csv", "json", "tsv"):
+        raise ConfigError(f"[storage] format must be csv, json or tsv, got {storage.format!r}")
+
     return Config(
         connection=_build(ConnectionConfig, section("connection"), "connection"),
         trigger=_build(TriggerConfig, section("trigger"), "trigger"),
@@ -140,6 +156,7 @@ def load_config(path: str | Path) -> Config:
         record_screen=_build(RecordScreenConfig, section("record_screen"), "record_screen"),
         record_waveform=_build(RecordWaveformConfig, section("record_waveform"), "record_waveform"),
         waveform=_build(WaveformConfig, section("waveform"), "waveform"),
+        storage=storage,
         http=_build(HttpConfig, section("http"), "http"),
         webui=_build(WebuiConfig, section("webui"), "webui"),
         serial=_build(SerialConfig, serial_data, "serial"),

@@ -15,7 +15,8 @@ HTTP 服务暴露成 REST 接口和一个网页控制台。通信支持 USB TMC 
 | PC 端录屏 | `record-screen` | 可用，真机验证 |
 | 示波器机内波形录制 | `record-waveform start\|stop\|show` | 可用，真机验证 |
 | 本机 HTTP 服务 + 网页控制台 | `serve` | 可用，真机验证 |
-| 波形数据导出 CSV | — | 未实现（doc/plan.md 阶段 7） |
+| 波形数据读取与 CSV/JSON/TSV 落盘 | `serve` 网页「波形数据」页 / HTTP | 可用，真机验证 |
+| 外部停止 + 波形回溯浏览（光标读采样值） | `POST /api/v1/external/stop` | 可用，真机验证 |
 | 串口规则联动 | — | 仅配置模型，未实现（阶段 11） |
 | LAN 连接 | `--ip` | 本机固件上不可用，见「已知限制」 |
 
@@ -346,6 +347,13 @@ curl -X POST http://127.0.0.1:8765/api/v1/trigger \
 | POST | `/api/v1/trigger` | 设置触发参数 |
 | POST | `/api/v1/trigger/fire` | 强制触发 `:TFORce` |
 | POST | `/api/v1/trigger/wait` | 武装单次、等触发、然后截图 |
+| POST | `/api/v1/trigger/run` \| `/api/v1/trigger/stop` | 恢复 / 冻结采集 |
+| GET | `/api/v1/waveform/preview` | 当前屏幕波形采样数据（JSON，`channels` 可重复传多通道） |
+| POST | `/api/v1/waveform/snapshot` | 立即读取并保存一份波形 |
+| POST | `/api/v1/external/stop` | 外部停止信号：冻结 + RAW 快照 |
+| GET | `/api/v1/waveform/snapshots` | 已保存的波形快照列表 |
+| GET | `/api/v1/waveform/snapshots/{name}` | 回读一份快照 |
+| POST | `/api/v1/waveform/sample` | 追加保存光标处采样点 |
 | POST | `/api/v1/record/screen/start` | 启动录屏（后台线程） |
 | POST | `/api/v1/record/screen/stop` | 停止录屏 |
 | GET | `/api/v1/record/status` | 录屏进度 |
@@ -379,6 +387,47 @@ curl -X POST http://127.0.0.1:8765/api/v1/record/screen/stop
 
 `/api/v1/files/{name}` 只允许 `output_root` 内的文件，路径穿越（如 `../secret`）会被拒绝。
 
+### 波形数据、外部停止与回溯浏览
+
+网页控制台切到「波形数据」页即可看到采样数据曲线，不只是一张屏幕截图。通道选择是**多选勾选框**（CH1~CH4 / MATH1），可同时叠加显示多个通道，每个通道一种颜色，光标处同时读出各通道电压。两种取数方式：
+
+- **读取当前波形**：`:WAVeform:MODE NORMal`，读屏幕窗口的采样点（不落盘）。
+- **外部停止并快照**：给示波器发 `:STOP` 冻结在当前位置，再以 `:WAVeform:MODE RAW`
+  从机内内存读一段更长的波形并落盘。任何第三方程序只要能发 HTTP 请求即可触发：
+
+```bash
+curl -X POST http://127.0.0.1:8765/api/v1/external/stop \
+  -H "Content-Type: application/json" \
+  -d '{"channels":["CHANnel1","CHANnel2"]}'
+```
+
+传 `channels` 数组即可一次冻结并读取多个通道，返回体里的 `series` 是每个通道一组
+`times`/`voltages`/`preamble`/`file`；单通道时仍保留顶层的 `times`/`voltages`/`file`
+以兼容旧调用。设备是逐通道切换 `:WAVeform:SOURce` 顺序读取的，共用同一时间窗。示波器会**保持在 STOP**，方便逐点查看；查看完点页面上的
+「恢复采集 RUN」，或调用：
+
+```bash
+curl -X POST http://127.0.0.1:8765/api/v1/trigger/run
+```
+
+页面操作：鼠标拖动平移、滚轮缩放、方向键移动光标（Shift+方向键逐点）、`+`/`-` 缩放、
+`Home`/`End` 跳到两端；光标所在点实时显示**索引、时间、电压值、采样间隔**。
+「保存光标采样点」把当前光标那一个点追加写入 `sample_dir`。历史快照在下方列出，点击即可回读。
+
+```bash
+# 当前屏幕波形（JSON，不落盘）
+curl "http://127.0.0.1:8765/api/v1/waveform/preview?channels=CHANnel1&channels=CHANnel2&points=1000"
+
+# 列出 / 回读已保存快照
+curl http://127.0.0.1:8765/api/v1/waveform/snapshots
+curl http://127.0.0.1:8765/api/v1/waveform/snapshots/wave_20261209_113221_475_ch1.csv
+
+# 保存一个光标采样点
+curl -X POST http://127.0.0.1:8765/api/v1/waveform/sample \
+  -H "Content-Type: application/json" \
+  -d '{"index":123,"time_s":-0.00312,"voltage_v":-0.71234,"channel":"CHANnel1"}'
+```
+
 ## 配置
 
 复制 `examples/config.toml` 后按需改。所有段都可省略，省略即用默认值。
@@ -411,6 +460,13 @@ wait_trigger = false
 frames = 100
 interval = 0.01
 
+[storage]
+waveform_dir = "captures/waveforms"   # 波形快照目录
+sample_dir = "captures/samples"       # 光标采样点目录
+format = "csv"                        # csv | json | tsv
+snapshot_points = 20000               # 外部停止时从 RAW 内存读的点数
+preview_points = 4000                 # 网页预览窗口点数
+
 [http]
 host = "127.0.0.1"
 port = 8765
@@ -425,7 +481,8 @@ output_root = "captures"
 3. **机内录制帧数受存储深度限制**，实测 `FMAX?` = 30；需要更多帧要调大存储深度。
 4. **单次模式等不到触发**多半是电平不在信号摆幅内，或慢变信号在窄时基下没有边沿，
    见「触发」一节的实测说明。`--force` 可作为兜底。
-5. 波形数据导出 CSV、串口规则联动尚未实现。
+5. 外部停止后示波器会保持 STOP，需手动恢复 RUN；RAW 快照点数受内存深度限制。
+6. 串口规则联动仍未实现。
 
 ## 测试
 
@@ -433,5 +490,5 @@ output_root = "captures"
 pytest
 ```
 
-当前 68 个测试全部通过，覆盖配置解析、IEEE 488.2 块解析、USB/LAN 传输、
-分片截图重组、触发状态机、录屏循环、HTTP 服务与文件访问防护。
+当前 84 个测试全部通过，覆盖配置解析、IEEE 488.2 块解析、USB/LAN 传输、
+分片截图重组、触发状态机、录屏循环、HTTP 服务与文件访问防护、波形快照、外部停止与多通道读取。
