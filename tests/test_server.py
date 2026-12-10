@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from dho_capture.config import Config, HttpConfig, StorageConfig
-from dho_capture.errors import DhoCaptureError
+from dho_capture.errors import DhoCaptureError, ScopeTimeoutError
 from dho_capture.server import ScopeService
 
 from fake_transport import FakeScope
@@ -31,6 +31,203 @@ def test_connect_reports_identity(tmp_path):
     assert info["connected"] is True
     assert info["model"] == "DHO924S"
     assert info["firmware"] == "00.01.04"
+
+
+def test_scope_info_reports_sample_rate_and_bandwidth(tmp_path):
+    scope = FakeScope()
+    scope.state[":ACQUIRE:SRATE?"] = "6.250000E+6"
+    service = _service(tmp_path, scope)
+    info = service.scope_info()
+    assert info["srate_hz"] == pytest.approx(6.25e6)
+    assert info["srate"] == "6.25 MSa/s"
+    assert info["bandwidth_bps"] >= 0
+    assert info["bytes_total"] > 0  # *IDN? and :ACQuire:SRATe? are counted
+    service.capture("PNG", "bw.png")
+    assert service.scope_info()["bytes_total"] > info["bytes_total"]
+
+
+def test_acquire_settings_and_sample_rate(tmp_path):
+    scope = FakeScope()
+    service = _service(tmp_path, scope)
+    settings = service.acquire_settings()
+    assert settings["mode"] == "NORMal"
+    assert settings["srate_hz"] == pytest.approx(6.25e6)
+    assert settings["timebase_s"] == pytest.approx(1e-2)
+
+    out = service.set_sample_rate(1.25e6)
+    assert out["requested_hz"] == pytest.approx(1.25e6)
+    assert out["actual_hz"] == pytest.approx(1.25e6)
+    assert out["clamped"] is False
+    assert scope.wrote(":TIMebase:MAIN:SCALe 0.05")
+
+
+def test_record_screen_supports_raw_mode(tmp_path):
+    scope = FakeScope()
+    service = _service(tmp_path, scope)
+    info = service.start_screen_recording({
+        "mode": "RAW",
+        "duration_s": 0.1,
+        "interval_ms": 10,
+        "waveform_points": 10,
+        "capture_screen": False,
+    })
+    assert info["waveform_mode"] == "RAW"
+    service.job.thread.join(timeout=10)
+    assert service.job.result.waveform_mode == "RAW"
+    assert scope.wrote(":STOP") and scope.wrote(":RUN")
+
+
+def test_usb_reset_closes_and_reconnects(tmp_path, monkeypatch):
+    scope = FakeScope()
+    service = _service(tmp_path, scope)
+
+    calls: list[str] = []
+
+    class ResettableScope(FakeScope):
+        def reset(self):
+            calls.append("reset")
+
+        def close(self):
+            calls.append("close")
+            super().close()
+
+    service.transport = ResettableScope()
+    # The USB short-circuit only applies to an active USB resource.
+    service.state.resource = "USB::1AB1::044C::FAKE::INSTR"
+    # Never touch real hardware from a unit test.
+    monkeypatch.setattr(
+        "dho_capture.usb_transport.UsbTmcTransport.diagnose",
+        staticmethod(lambda vid=0, pid=0: [
+            {"path": "fake", "ok": True, "win32_error": 0, "stage": "open"}
+        ]),
+    )
+    out = service.reset_usb({"reconnect": True})
+    assert calls == ["close"]  # no pipe/device reset on a live channel
+    assert out["before"]["service_holds_handle"] is True
+    assert out["after"]["service_holds_handle"] is False
+    assert out["after"]["usable_here"] is True
+    assert out["reconnected"] is True
+    assert out["idn"].startswith("RIGOL TECHNOLOGIES,DHO924S")
+
+
+def test_usb_diagnostics_reports_foreign_handle(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    service.transport = None
+    monkeypatch.setattr(
+        "dho_capture.usb_transport.UsbTmcTransport.diagnose",
+        staticmethod(lambda vid=0, pid=0: [
+            {"path": "fake", "ok": False, "win32_error": 5,
+             "stage": "CreateFileW", "error": "ACCESS_DENIED"}
+        ]),
+    )
+    diag = service.usb_diagnostics()
+    assert diag["held_elsewhere"] is True
+    assert "占用" in diag["holder_hint"]
+    assert diag["usable_here"] is False
+
+
+def test_usb_diagnostics_reports_leaked_orphan_handle(tmp_path, monkeypatch):
+    """A handle leaked by a failed connect must be named as ours, not foreign."""
+    service = _service(tmp_path)
+    service.transport = None
+    monkeypatch.setattr(
+        "dho_capture.usb_transport.UsbTmcTransport.diagnose",
+        staticmethod(lambda vid=0, pid=0: [
+            {"path": "fake", "ok": False, "win32_error": 5,
+             "stage": "CreateFileW", "error": "ACCESS_DENIED"}
+        ]),
+    )
+    monkeypatch.setattr(
+        "dho_capture.usb_transport.UsbTmcTransport.live_channel_count",
+        classmethod(lambda cls: 1),
+    )
+    diag = service.usb_diagnostics()
+    assert diag["service_holds_handle"] is True
+    assert diag["held_elsewhere"] is False
+    assert diag["live_channels"] == 1
+    assert "未释放" in diag["holder_hint"]
+
+
+def test_connect_retries_after_stale_usbtmc_response(tmp_path):
+    """A message orphaned by an aborted query must not abort the connection."""
+
+    class StaleScope(FakeScope):
+        def __init__(self):
+            super().__init__()
+            self.idn_calls = 0
+
+        def query(self, cmd: str, *, strip: bool = True) -> str:
+            if cmd.strip().upper() == "*IDN?":
+                self.idn_calls += 1
+                if self.idn_calls == 1:
+                    raise ScopeTimeoutError("Unexpected USBTMC response MsgID 0xBA")
+            return super().query(cmd, strip=strip)
+
+    scope = StaleScope()
+    config = Config(
+        http=HttpConfig(output_root=str(tmp_path)),
+        storage=StorageConfig(
+            waveform_dir=str(tmp_path / "waveforms"),
+            sample_dir=str(tmp_path / "samples"),
+            format="csv",
+        ),
+    )
+    service = ScopeService(lambda: (scope, "FAKE::SCOPE::INSTR"), config)
+    assert service.connect() is True
+    assert scope.idn_calls == 2
+    assert service.state.idn.startswith("RIGOL TECHNOLOGIES,DHO924S")
+
+
+def test_usb_reset_without_transport_does_not_force_device_clear(tmp_path, monkeypatch):
+    """A healthy device must not be CLEARed just because reset was clicked.
+
+    The CLEAR is only issued by connect() when its own probe fails; forcing it
+    here left the DHO924S accepting writes but never answering.
+    """
+    service = _service(tmp_path)
+    service.transport = None
+    calls: list[str] = []
+    monkeypatch.setattr(
+        "dho_capture.usb_transport.UsbTmcTransport.diagnose",
+        staticmethod(lambda vid=0, pid=0: [
+            {"path": "fake", "ok": True, "win32_error": 0, "stage": "open"}
+        ]),
+    )
+    monkeypatch.setattr(
+        "dho_capture.usb_transport.UsbTmcTransport.device_clear",
+        classmethod(lambda cls, vid=0, pid=0, timeout_ms=2500: calls.append("clear") or True),
+    )
+    out = service.reset_usb({"reconnect": False})
+    assert calls == []
+    assert "no_active_handle" in out["steps"]
+    assert out["after"]["usable_here"] is True
+
+
+def test_configure_connection_closes_transport_on_failure(tmp_path, monkeypatch):
+    """A failed re-connect must not leak the WinUSB handle."""
+    closed: list[bool] = []
+
+    class FailingScope(FakeScope):
+        def connect(self, resource=""):
+            raise RuntimeError("boom")
+
+        def close(self):
+            closed.append(True)
+            super().close()
+
+    service = _service(tmp_path)
+    service.transport = None
+
+    import dho_capture.cli as cli_mod
+
+    def fake_make_transport(config):
+        return FailingScope(), "FAKE::SCOPE::INSTR"
+
+    monkeypatch.setattr(cli_mod, "make_transport", fake_make_transport)
+    with pytest.raises(RuntimeError):
+        service.configure_connection({"mode": "usb"})
+    assert closed == [True]
+    assert service.transport is None
 
 
 def test_capture_writes_file_and_manifest(tmp_path):
@@ -104,6 +301,20 @@ def test_recording_lifecycle(tmp_path):
     status = service.recording_status()
     assert status["running"] is False
     assert status["frames"] >= 1
+
+
+def test_stop_recording_and_reject_restart_while_running(tmp_path):
+    service = _service(tmp_path)
+    started = service.start_screen_recording(
+        {"interval_ms": 20, "duration_s": 5, "session": "s_stop"}
+    )
+    assert started["ok"] is True
+    with pytest.raises(DhoCaptureError, match="already running"):
+        service.start_screen_recording({"session": "s_again"})
+    stopped = service.stop_screen_recording()
+    assert stopped["ok"] is True
+    assert stopped["running"] is False
+    assert stopped["session_dir"].endswith("s_stop")
 
 
 def test_screen_recording_with_waveforms_via_service(tmp_path):
@@ -290,6 +501,31 @@ def test_list_connections_is_fast_and_shape(tmp_path):
     assert info["mode"] in ("auto", "usb", "lan", "socket")
     assert "usb_resources" not in info  # enum moved to scan_connections
     assert info["active"]["connected"] is True
+
+
+def test_remote_control_url_uses_input_then_config(tmp_path):
+    service = _service(tmp_path)
+    service.config.connection.ip = "192.168.1.100"
+    assert service.remote_control_url()["url"] == "http://192.168.1.100/"
+    assert service.remote_control_url("10.0.0.2")["url"] == "http://10.0.0.2/"
+    assert service.remote_control_url("dho924s.local")["url"] == "http://dho924s.local/"
+
+
+def test_remote_control_url_rejects_bad_host(tmp_path):
+    service = _service(tmp_path)
+    with pytest.raises(DhoCaptureError, match="未配置示波器 IP"):
+        service.remote_control_url()
+    for bad in ("http://192.168.1.1", "192.168..1", "javascript:alert(1)", "1.2.3.4:80"):
+        with pytest.raises(DhoCaptureError, match="非法示波器地址"):
+            service.remote_control_url(bad)
+
+
+def test_console_has_remote_control_button():
+    from dho_capture.server import CONSOLE_HTML
+
+    assert 'onclick="openRemoteControl()"' in CONSOLE_HTML
+    assert "async function openRemoteControl()" in CONSOLE_HTML
+    assert "/api/v1/remote-control" in CONSOLE_HTML
 
 
 def test_configure_connection_rejects_bad_mode(tmp_path):

@@ -22,6 +22,11 @@ _DEFAULT_STATE = {
     ":RECORD:WRECORD:FINTERVAL?": "1.000000E-8",
     ":RECORD:WRECORD:OPERATE?": "STOP",
     ":WAVEFORM:PREAMBLE?": "1,2,1000,1,1.000000E-8,0,0,1.000000E-3,0,32768",
+    ":ACQUIRE:SRATE?": "6.250000E+6",
+    ":ACQUIRE:MDEPTH?": "1.0000E+06",
+    ":TIMEBASE:MAIN:SCALE?": "1.000000E-2",
+    ":WAVEFORM:MODE?": "NORM",
+    ":WAVEFORM:POINTS?": "1000",
 }
 
 
@@ -64,6 +69,13 @@ class FakeScope:
             self.state[":TRIGGER:STATUS?"] = "WAIT"
         elif upper.startswith(":WAVEFORM:POINTS "):
             self.waveform_points = int(cmd.split(maxsplit=1)[1])
+            self.state[":WAVEFORM:POINTS?"] = str(self.waveform_points)
+        elif upper.startswith(":WAVEFORM:MODE "):
+            self.state[":WAVEFORM:MODE?"] = cmd.split(maxsplit=1)[1]
+        elif upper.startswith(":TIMEBASE:MAIN:SCALE "):
+            scale = float(cmd.split(maxsplit=1)[1])
+            self.state[":TIMEBASE:MAIN:SCALE?"] = f"{scale:.6E}"
+            self.state[":ACQUIRE:SRATE?"] = f"{62500.0 / scale:.6E}"
 
     def query(self, cmd: str, *, strip: bool = True) -> str:
         upper = " ".join(cmd.strip().upper().split())

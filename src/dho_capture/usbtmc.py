@@ -15,7 +15,7 @@ import struct
 import sys
 import time
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from .errors import ScopeNotConnectedError, ScopeTimeoutError
 
@@ -24,6 +24,7 @@ MSG_REQUEST_DEV_DEP_MSG_IN = 0x02
 MSG_DEV_DEP_MSG_IN = 0x02
 
 REQUEST_INITIATE_CLEAR = 0x05
+REQUEST_CHECK_CLEAR_STATUS = 0x06
 
 # Bulk-IN requests ask for at most this many bytes.  The DHO firmware gets
 # confused when a single request asks for megabytes, so keep the window small;
@@ -38,6 +39,8 @@ PIPE_TRANSFER_TIMEOUT = 0x03
 USBD_PIPE_TYPE_BULK = 2
 
 ERROR_INSUFFICIENT_BUFFER = 122
+ERROR_ACCESS_DENIED = 5
+ERROR_SHARING_VIOLATION = 32
 ERROR_NO_MORE_ITEMS = 259
 ERROR_TIMEOUT = 1460
 ERROR_SEM_TIMEOUT = 121
@@ -97,6 +100,24 @@ class BulkInHeader:
     @property
     def eom(self) -> bool:
         return bool(self.attributes & 0x01)
+
+
+def _win32_hint(code: int) -> str:
+    """Turn a Win32 error into an actionable hint for the device interface."""
+    if code == ERROR_ACCESS_DENIED:
+        return ("Win32 error 5 (ACCESS_DENIED): the interface is already open. "
+                "Another process (often a stale copy of this service) holds the "
+                "WinUSB handle; close it or use the USB reset.")
+    if code == ERROR_SHARING_VIOLATION:
+        return ("Win32 error 32 (SHARING_VIOLATION): another handle opened the "
+                "device without sharing; close that program first.")
+    return f"Win32 error {code}"
+
+
+# Every open WinUSB channel is tracked here.  A failed connect() can otherwise
+# leave a handle owned by no reachable object, which blocks all later opens with
+# ACCESS_DENIED until the process exits; close_all() is the escape hatch.
+_LIVE_CHANNELS: list[Any] = []
 
 
 def parse_bulk_in_header(raw: bytes) -> BulkInHeader:
@@ -445,6 +466,10 @@ class _WinUsbApi:
         w.WinUsb_SetPipePolicy.restype = ctypes.c_bool
         w.WinUsb_FlushPipe.argtypes = [ctypes.c_void_p, ctypes.c_ubyte]
         w.WinUsb_FlushPipe.restype = ctypes.c_bool
+        w.WinUsb_AbortPipe.argtypes = [ctypes.c_void_p, ctypes.c_ubyte]
+        w.WinUsb_AbortPipe.restype = ctypes.c_bool
+        w.WinUsb_ResetPipe.argtypes = [ctypes.c_void_p, ctypes.c_ubyte]
+        w.WinUsb_ResetPipe.restype = ctypes.c_bool
         w.WinUsb_ReadPipe.argtypes = [
             ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_void_p, ctypes.c_ulong,
             ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p,
@@ -483,6 +508,7 @@ class WinUsbChannel:
         self.timeout_ms = timeout_ms
         self._closed = False
         self._last_buffer: memoryview = memoryview(b"")
+        _LIVE_CHANNELS.append(self)
         # Manual-reset event used to wait for overlapped transfers.
         self._event = api.kernel32.CreateEventW(None, True, False, None)
         if not self._event:
@@ -513,6 +539,27 @@ class WinUsbChannel:
     def flush(self) -> None:
         """Discard any pending bytes on the Bulk-IN pipe."""
         self._api.winusb.WinUsb_FlushPipe(self._handle, self._bulk_in)
+
+    def reset_pipes(self) -> None:
+        """Abort in-flight transfers and clear a stalled Bulk-IN/Bulk-OUT pipe.
+
+        This is the software-level USB reset: it cancels pending overlapped I/O
+        and issues CLEAR_FEATURE(ENDPOINT_HALT) through ``WinUsb_ResetPipe``, so
+        a pipe left halted by an aborted transfer works again without unplugging
+        the cable or restarting the process.
+        """
+        for pipe in (self._bulk_in, self._bulk_out):
+            try:
+                self._api.kernel32.CancelIo(self._device_handle)
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+            try:
+                self._api.winusb.WinUsb_AbortPipe(self._handle, pipe)
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+            self._api.winusb.WinUsb_ResetPipe(self._handle, pipe)
+        self._set_timeouts()
+        self.flush()
 
     def _run_overlapped(self, call, size: int, operation: str,
                         allow_partial_timeout: bool = False) -> bytes:
@@ -611,6 +658,30 @@ class WinUsbChannel:
             f"control request 0x{request:02X}",
         )
 
+    def device_clear(self, timeout_s: float = 1.5) -> bool:
+        """USBTMC CLEAR: reset the instrument's bulk protocol state.
+
+        DHO firmware wedges its Bulk-OUT pipe when a client dies mid-transfer;
+        Abort/ResetPipe alone cannot fix that (the device still refuses writes),
+        but the standard INITIATE_CLEAR + CHECK_CLEAR_STATUS sequence can, which
+        saves a power cycle.  Must be followed by ``reset_pipes()`` so the noise
+        the clear leaves on Bulk-IN is dropped.
+        """
+        try:
+            self.control_in(REQUEST_INITIATE_CLEAR, 0, 0, 1)
+        except Exception:  # noqa: BLE001 - firmware may not answer at all
+            return False
+        deadline = time.monotonic() + max(0.1, timeout_s)
+        while time.monotonic() < deadline:
+            try:
+                status = self.control_in(REQUEST_CHECK_CLEAR_STATUS, 0, 0, 1)
+            except Exception:  # noqa: BLE001
+                return False
+            if status and status[0] == 0x01:  # CLEAR_STATUS_DONE
+                return True
+            time.sleep(0.05)
+        return False
+
     def close(self) -> None:
         if self._closed:
             return
@@ -620,8 +691,140 @@ class WinUsbChannel:
             self._event = None
         self._api.winusb.WinUsb_Free(self._handle)
         self._api.kernel32.CloseHandle(self._device_handle)
+        try:
+            _LIVE_CHANNELS.remove(self)
+        except ValueError:
+            pass
+
+    @classmethod
+    def close_all(cls) -> int:
+        """Close every channel this process still owns; returns the count.
+
+        Used by the USB reset button: a handle leaked by a failed connect() has
+        no reachable owner, so nothing else can free it.
+        """
+        closed = 0
+        for channel in list(_LIVE_CHANNELS):
+            try:
+                channel.close()
+                closed += 1
+            except Exception:  # noqa: BLE001 - keep releasing the rest
+                pass
+        _LIVE_CHANNELS.clear()
+        return closed
+
+    @classmethod
+    def live_channels(cls) -> int:
+        """How many WinUSB handles this process currently holds."""
+        return len(_LIVE_CHANNELS)
 
     # ----- enumeration ----------------------------------------------
+    @classmethod
+    def diagnose(cls, vid: int = 0, pid: int = 0) -> list[dict]:
+        """Probe every matching interface and explain, per interface, why it failed.
+
+        ``discover()`` deliberately skips interfaces it cannot open, which turns
+        "the handle is already held by another process" (Win32 error 5) into a
+        misleading "no device found".  This helper keeps the reason.
+        """
+        if sys.platform != "win32":
+            return [{"path": "", "ok": False, "error": "native USB only on Windows"}]
+        api = _WinUsbApi()
+        guid = _guid_from_string(_GUID_USB_DEVICE)
+        info_set = api.setupapi.SetupDiGetClassDevsW(
+            ctypes.byref(guid), None, None, _DIGCF_PRESENT | _DIGCF_DEVICEINTERFACE
+        )
+        if info_set in (None, _INVALID_HANDLE_VALUE):
+            return [{"path": "", "ok": False, "error": "SetupDiGetClassDevs failed"}]
+        out: list[dict] = []
+        index = 0
+        try:
+            while index < 1000:
+                interface = _SPDeviceInterfaceData()
+                interface.cbSize = ctypes.sizeof(interface)
+                if not api.setupapi.SetupDiEnumDeviceInterfaces(
+                    info_set, None, ctypes.byref(guid), index, ctypes.byref(interface)
+                ):
+                    if ctypes.get_last_error() == ERROR_NO_MORE_ITEMS:
+                        break
+                    index += 1
+                    continue
+                index += 1
+                required = ctypes.c_ulong(0)
+                api.setupapi.SetupDiGetDeviceInterfaceDetailW(
+                    info_set, ctypes.byref(interface), None, 0, ctypes.byref(required), None
+                )
+                if not required.value:
+                    continue
+                buffer = ctypes.create_string_buffer(required.value)
+                detail_ptr = ctypes.cast(buffer, ctypes.POINTER(_SPDeviceInterfaceDetailDataW))
+                detail_ptr.contents.cbSize = ctypes.sizeof(_SPDeviceInterfaceDetailDataW)
+                if not api.setupapi.SetupDiGetDeviceInterfaceDetailW(
+                    info_set, ctypes.byref(interface), detail_ptr, required.value,
+                    ctypes.byref(required), None
+                ):
+                    continue
+                path = ctypes.cast(
+                    ctypes.addressof(detail_ptr.contents) + ctypes.sizeof(ctypes.c_ulong),
+                    ctypes.c_wchar_p,
+                ).value
+                if not path:
+                    continue
+                # Filter by the VID/PID embedded in the interface path before
+                # opening anything: probing every USB device on the machine is
+                # both slow and rude to unrelated hardware.
+                lowered = path.lower()
+                if vid and f"vid_{vid:04x}" not in lowered:
+                    continue
+                if pid and f"pid_{pid:04x}" not in lowered:
+                    continue
+                entry = {"path": path, "ok": False, "win32_error": 0, "stage": ""}
+                handle = api.kernel32.CreateFileW(
+                    path, _GENERIC_READ | _GENERIC_WRITE,
+                    _FILE_SHARE_READ | _FILE_SHARE_WRITE, None,
+                    _OPEN_EXISTING, _FILE_ATTRIBUTE_NORMAL | _FILE_FLAG_OVERLAPPED, None,
+                )
+                if handle in (None, _INVALID_HANDLE_VALUE):
+                    entry.update(
+                        stage="CreateFileW",
+                        win32_error=ctypes.get_last_error(),
+                        error=_win32_hint(ctypes.get_last_error()),
+                    )
+                    out.append(entry)
+                    continue
+                entry["stage"] = "open"
+                interface_handle = ctypes.c_void_p()
+                if not api.winusb.WinUsb_Initialize(handle, ctypes.byref(interface_handle)):
+                    entry.update(stage="WinUsb_Initialize",
+                                 win32_error=ctypes.get_last_error())
+                    api.kernel32.CloseHandle(handle)
+                    out.append(entry)
+                    continue
+                descriptor = _USBDeviceDescriptor()
+                transferred = ctypes.c_ulong(0)
+                if not api.winusb.WinUsb_GetDescriptor(
+                    interface_handle, 1, 0, 0, ctypes.byref(descriptor),
+                    ctypes.sizeof(descriptor), ctypes.byref(transferred),
+                ):
+                    entry.update(stage="GetDescriptor",
+                                 win32_error=ctypes.get_last_error())
+                else:
+                    entry.update(
+                        ok=True,
+                        vid=f"0x{descriptor.idVendor:04X}",
+                        pid=f"0x{descriptor.idProduct:04X}",
+                    )
+                api.winusb.WinUsb_Free(interface_handle)
+                api.kernel32.CloseHandle(handle)
+                if vid and descriptor.idVendor != vid:
+                    entry["ok"] = False
+                if pid and descriptor.idProduct != pid:
+                    entry["ok"] = False
+                out.append(entry)
+        finally:
+            api.setupapi.SetupDiDestroyDeviceInfoList(info_set)
+        return out
+
     @classmethod
     def discover(cls, vid: int = 0, pid: int = 0, serial: str = "",
                  timeout_ms: int = 10000) -> list["WinUsbChannel"]:

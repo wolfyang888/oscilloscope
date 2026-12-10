@@ -211,11 +211,31 @@ def _lan_transport(config: Config, resource: str) -> tuple[SocketTransport, str]
     return SocketTransport(ip, port=port, timeout_ms=conn.timeout_ms), f"{ip}:{port}"
 
 
+def _visa_lan_transport(config: Config, resource: str) -> tuple[Any, str] | None:
+    """Build a PyVISA VXI-11/HiSLIP transport for ``TCPIP::<ip>::INSTR``.
+
+    Many RIGOL scopes (e.g. DHO924S) expose VXI-11 on port 111 but leave the
+    raw SCPI socket on 5025 disabled. This path works with just an IP and no
+    extra port configuration. Returns ``None`` when PyVISA is unavailable.
+    """
+    if not _pyvisa_available():
+        return None
+    conn = config.connection
+    if resource:
+        visa_res = resource
+    else:
+        if not conn.ip:
+            return None
+        visa_res = f"TCPIP::{conn.ip}::INSTR"
+    return ScopeTransport(timeout_ms=conn.timeout_ms), visa_res
+
+
 def make_transport(config: Config) -> tuple[Any, str]:
     """Create a transport based on connection mode, platform and installed backends.
 
     USB priority: PyVISA (all platforms) > native WinUSB TMC (Windows only).
-    ``auto`` tries USB first, then falls back to LAN socket when an IP is set.
+    LAN priority: PyVISA VXI-11 (``lan``) > stdlib raw socket (``socket``).
+    ``auto`` tries USB first, then VXI-11/raw socket when an IP is set.
     """
     conn = config.connection
     mode = conn.mode.lower()
@@ -227,15 +247,22 @@ def make_transport(config: Config) -> tuple[Any, str]:
     if mode == "socket" or resource.upper().endswith("::SOCKET"):
         return _lan_transport(config, resource)
     if mode == "lan":
+        # Prefer VXI-11; fall back to raw socket only when PyVISA is missing.
+        visa = _visa_lan_transport(config, resource)
+        if visa is not None:
+            return visa
         return _lan_transport(config, resource)
 
-    # auto: USB (PyVISA, then native WinUSB) then LAN socket.
+    # auto: USB (PyVISA, then native WinUSB), then LAN (VXI-11, then socket).
     try:
         return _usb_transport(config, "")
     except ScopeNotConnectedError:
         pass
 
     if ip:
+        visa = _visa_lan_transport(config, "")
+        if visa is not None:
+            return visa
         return _lan_transport(config, resource)
     raise ScopeNotConnectedError(
         "No USB TMC device, PyVISA backend or IP configured. "

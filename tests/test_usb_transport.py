@@ -276,3 +276,81 @@ def test_cli_list_usb_uses_pyvisa_on_linux(monkeypatch):
     assert payload["resources"] == ["USB0::0x1AB1::0x044C::S1::0::INSTR"]
     assert payload["platform"] == "linux"
     assert payload["native_usb"] is False
+
+
+def test_cli_make_transport_lan_prefers_vxi11(monkeypatch):
+    """LAN mode uses PyVISA VXI-11 (TCPIP::ip::INSTR), not raw socket 5025."""
+    monkeypatch.setattr(cli, "_pyvisa_available", lambda: True)
+    cfg = load_config(Path(__file__).resolve().parents[1] / "examples" / "config.toml")
+    cfg.connection.mode = "lan"
+    cfg.connection.ip = "192.168.17.114"
+    cfg.connection.resource = ""
+    transport, desc = cli.make_transport(cfg)
+    assert isinstance(transport, ScopeTransport)
+    assert desc == "TCPIP::192.168.17.114::INSTR"
+
+
+def test_cli_make_transport_lan_falls_back_to_socket_without_pyvisa(monkeypatch):
+    """Without PyVISA, LAN mode falls back to the stdlib raw socket transport."""
+    from dho_capture.socket_transport import SocketTransport
+
+    monkeypatch.setattr(cli, "_pyvisa_available", lambda: False)
+    cfg = load_config(Path(__file__).resolve().parents[1] / "examples" / "config.toml")
+    cfg.connection.mode = "lan"
+    cfg.connection.ip = "192.168.17.114"
+    cfg.connection.resource = ""
+    transport, desc = cli.make_transport(cfg)
+    assert isinstance(transport, SocketTransport)
+    assert desc == "192.168.17.114:5025"
+
+
+def test_cli_make_transport_lan_with_explicit_socket_resource(monkeypatch):
+    """An explicit ::SOCKET resource forces raw socket even in LAN mode."""
+    from dho_capture.socket_transport import SocketTransport
+
+    monkeypatch.setattr(cli, "_pyvisa_available", lambda: True)
+    cfg = load_config(Path(__file__).resolve().parents[1] / "examples" / "config.toml")
+    cfg.connection.mode = "lan"
+    cfg.connection.resource = "TCPIP::192.168.17.114::5025::SOCKET"
+    transport, desc = cli.make_transport(cfg)
+    assert isinstance(transport, SocketTransport)
+    assert desc == "192.168.17.114:5025"
+
+
+def test_cli_make_transport_lan_prefers_vxi11(monkeypatch):
+    """LAN mode uses PyVISA VXI-11 (TCPIP::ip::INSTR), not raw socket 5025."""
+    monkeypatch.setattr(cli, "_pyvisa_available", lambda: True)
+    cfg = load_config(Path(__file__).resolve().parents[1] / "examples" / "config.toml")
+    cfg.connection.mode = "lan"
+    cfg.connection.ip = "192.168.17.114"
+    cfg.connection.resource = ""
+    transport, desc = cli.make_transport(cfg)
+    assert isinstance(transport, ScopeTransport)
+    assert desc == "TCPIP::192.168.17.114::INSTR"
+
+
+def test_cli_make_transport_lan_falls_back_to_socket_without_pyvisa(monkeypatch):
+    """Without PyVISA, LAN mode falls back to the stdlib raw socket transport."""
+    from dho_capture.socket_transport import SocketTransport
+
+    monkeypatch.setattr(cli, "_pyvisa_available", lambda: False)
+    cfg = load_config(Path(__file__).resolve().parents[1] / "examples" / "config.toml")
+    cfg.connection.mode = "lan"
+    cfg.connection.ip = "192.168.17.114"
+    cfg.connection.resource = ""
+    transport, desc = cli.make_transport(cfg)
+    assert isinstance(transport, SocketTransport)
+    assert desc == "192.168.17.114:5025"
+
+
+def test_cli_make_transport_lan_with_explicit_socket_resource(monkeypatch):
+    """An explicit ::SOCKET resource forces raw socket even in LAN mode."""
+    from dho_capture.socket_transport import SocketTransport
+
+    monkeypatch.setattr(cli, "_pyvisa_available", lambda: True)
+    cfg = load_config(Path(__file__).resolve().parents[1] / "examples" / "config.toml")
+    cfg.connection.mode = "lan"
+    cfg.connection.resource = "TCPIP::192.168.17.114::5025::SOCKET"
+    transport, desc = cli.make_transport(cfg)
+    assert isinstance(transport, SocketTransport)
+    assert desc == "192.168.17.114:5025"

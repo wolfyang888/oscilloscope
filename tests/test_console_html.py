@@ -75,6 +75,23 @@ def test_required_console_functions_exist():
         assert name in js, f"missing {name}() in console script"
 
 
+def test_record_buttons_track_backend_state():
+    """Start/stop must never both be enabled; replay errors go to their own box."""
+    assert 'id="btnStartRec"' in CONSOLE_HTML
+    assert 'id="btnStopRec" disabled' in CONSOLE_HTML
+    assert 'id="replayOut"' in CONSOLE_HTML
+    js = _script()
+    assert "function setRecordButtons" in js
+    assert "async function syncRecordState" in js
+    assert "/api/v1/record/status" in js
+    tick = js.split("async function tick", 1)[1]
+    assert "syncRecordState()" in tick
+    start = js.split("async function startRec", 1)[1]
+    assert "setRecordButtons(false,true)" in start
+    stop = js.split("async function stopRec", 1)[1]
+    assert "setRecordButtons(true,true)" in stop
+
+
 def test_serial_panel_has_mode_and_resume_controls():
     """The two switches that decide capture semantics must stay reachable."""
     assert 'id="syMode"' in CONSOLE_HTML

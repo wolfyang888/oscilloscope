@@ -10,10 +10,13 @@ lock and recording runs in a background thread.
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import re
 import threading
 import time
 import traceback
+from collections import deque
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,7 +24,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .config import Config
-from .errors import DhoCaptureError, ScopeNotConnectedError
+from .errors import DhoCaptureError, ScopeNotConnectedError, ScopeTimeoutError
 from .models import TriggerConfig
 from .record import (
     RecordResult,
@@ -34,6 +37,7 @@ from .screenshot import capture_image
 from .scope import ensure_supported, identify
 from .trigger import TriggerController
 from .waveform import (
+    VALID_MODES,
     append_sample_record,
     read_waveform,
     read_waveform_file,
@@ -42,6 +46,127 @@ from .waveform import (
 )
 
 TransportFactory = Callable[[], tuple[Any, str]]
+
+
+class IoMeter:
+    """Rolling payload-byte counter used for the UI bandwidth readout."""
+
+    def __init__(self, window_s: float = 5.0):
+        self.window_s = window_s
+        self._lock = threading.Lock()
+        self._events: deque[tuple[float, int]] = deque()
+        self.total = 0
+
+    def add(self, count: int) -> None:
+        if count <= 0:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._events.append((now, count))
+            self.total += count
+            cutoff = now - self.window_s
+            while self._events and self._events[0][0] < cutoff:
+                self._events.popleft()
+
+    def byte_rate(self) -> float:
+        """Average payload bytes/s over the last ``window_s`` seconds."""
+        now = time.monotonic()
+        with self._lock:
+            cutoff = now - self.window_s
+            while self._events and self._events[0][0] < cutoff:
+                self._events.popleft()
+            total = sum(count for _, count in self._events)
+        return total / self.window_s
+
+    def reset(self) -> None:
+        with self._lock:
+            self._events.clear()
+            self.total = 0
+
+
+class MeteredTransport:
+    """Delegate SCPI calls to the real transport while counting payload bytes.
+
+    Counting is done at the SCPI layer, so it works for USB TMC, VISA and raw
+    LAN sockets alike and never opens an extra device handle.
+    """
+
+    def __init__(self, inner: Any, meter: IoMeter):
+        object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "_meter", meter)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    @property
+    def inner_type(self) -> str:
+        return type(self._inner).__name__
+
+    @staticmethod
+    def _cmd_bytes(cmd: str) -> int:
+        return len(str(cmd).encode("utf-8", errors="replace"))
+
+    @staticmethod
+    def _result_bytes(result: Any) -> int:
+        if isinstance(result, (bytes, bytearray, memoryview)):
+            return len(result)
+        return len(str(result).encode("utf-8", errors="replace"))
+
+    def write(self, cmd: str) -> None:
+        self._meter.add(self._cmd_bytes(cmd))
+        return self._inner.write(cmd)
+
+    def query(self, cmd: str, *, strip: bool = True) -> str:
+        self._meter.add(self._cmd_bytes(cmd))
+        result = self._inner.query(cmd, strip=strip)
+        self._meter.add(self._result_bytes(result))
+        return result
+
+    def query_binary(self, cmd: str) -> bytes:
+        self._meter.add(self._cmd_bytes(cmd))
+        result = self._inner.query_binary(cmd)
+        self._meter.add(self._result_bytes(result))
+        return result
+
+    def close(self) -> None:
+        return self._inner.close()
+
+
+def _format_sample_rate(hz: float) -> str:
+    if hz <= 0:
+        return "—"
+    if hz >= 1e6:
+        return f"{hz / 1e6:.3g} MSa/s"
+    if hz >= 1e3:
+        return f"{hz / 1e3:.3g} kSa/s"
+    return f"{hz:.0f} Sa/s"
+
+
+def _format_bps(bps: float) -> str:
+    if bps <= 0:
+        return "0 bps"
+    if bps >= 1e6:
+        return f"{bps / 1e6:.2f} Mbps"
+    if bps >= 1e3:
+        return f"{bps / 1e3:.2f} kbps"
+    return f"{bps:.0f} bps"
+
+
+def _is_stale_usb_response(exc: BaseException) -> bool:
+    """True when a USBTMC answer was garbage or lost, not permanently absent.
+
+    Killing a process in the middle of a query leaves the answer queued on the
+    device, so the next session reads that orphan message first and sees a bogus
+    MsgID / bTag; and right after a device CLEAR the first query is often
+    dropped.  Both are cured by asking once more, so retry before failing.
+    """
+    text = f"{type(exc).__name__}: {exc}"
+    return any(
+        marker in text
+        for marker in ("Unexpected USBTMC response", "Truncated USBTMC",
+                       "bTag inverse mismatch",
+                       "Timeout while waiting for USB TMC response")
+    )
 
 
 @dataclass
@@ -54,6 +179,9 @@ class ServiceState:
     error: str = ""
     started_at: str = ""
     last_frame: str = ""
+    srate_hz: float = 0.0
+    srate_error: str = ""
+    srate_at: float = 0.0
 
 
 @dataclass
@@ -66,44 +194,100 @@ class RecordingJob:
     error: str = ""
     frames: int = 0
     started_at: float = 0.0
+    waveform_mode: str = "NORMal"
 
 
 class ScopeService:
     """Owns the single transport and serialises all device access."""
 
     def __init__(self, factory: TransportFactory, config: Config):
-        self.factory = factory
+        self.meter = IoMeter()
+        self._raw_factory = factory
+
+        def metered_factory() -> tuple[Any, str]:
+            transport, desc = factory()
+            return MeteredTransport(transport, self.meter), desc
+
+        self.factory = metered_factory
         self.config = config
         self.lock = threading.RLock()
         self.transport: Any | None = None
         self.state = ServiceState(started_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
         self.job = RecordingJob()
         self.trigger_cfg = config.trigger
+        self.waveform_mode = config.record_screen.waveform_mode
 
     # ----- lifecycle --------------------------------------------------
+    def _release_handles(self, transport: Any | None) -> int:
+        """Close one transport plus any orphaned WinUSB handle; return freed."""
+        if transport is not None:
+            try:
+                transport.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            from .usb_transport import UsbTmcTransport as _Usb
+
+            return _Usb.force_close_all()
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def _revive_usb(self) -> bool:
+        """Run the USBTMC CLEAR on a throwaway handle (USB modes only)."""
+        if self.config.connection.mode not in ("usb", "auto"):
+            return False
+        try:
+            from .usb_transport import UsbTmcTransport as _Usb
+
+            conn = self.config.connection
+            return _Usb.device_clear(conn.vid, conn.pid)
+        except Exception:  # noqa: BLE001
+            return False
+
     def connect(self, required: bool = False) -> bool:
         with self.lock:
             if self.transport is not None:
                 return True
-            try:
-                transport, desc = self.factory()
-                transport.connect(desc)
-                info = identify(transport)
-                ensure_supported(info)
-                self.transport = transport
-                self.state.connected = True
-                self.state.resource = desc
-                self.state.idn = info.raw
-                self.state.model = info.model
-                self.state.firmware = info.firmware
-                self.state.error = ""
-                return True
-            except Exception as exc:  # noqa: BLE001 - service stays up
-                self.state.connected = False
-                self.state.error = f"{type(exc).__name__}: {exc}"
-                if required:
-                    raise
-                return False
+            transport = None
+            last_exc: BaseException | None = None
+            for attempt in range(3):
+                try:
+                    transport, desc = self.factory()
+                    self.meter.reset()
+                    transport.connect(desc)
+                    info = identify(transport)
+                    ensure_supported(info)
+                    self.transport = transport
+                    self.state.connected = True
+                    self.state.resource = desc
+                    self.state.idn = info.raw
+                    self.state.model = info.model
+                    self.state.firmware = info.firmware
+                    self.state.error = ""
+                    return True
+                except Exception as exc:  # noqa: BLE001 - service stays up
+                    last_exc = exc
+                    freed = self._release_handles(transport)
+                    transport = None
+                    if freed:
+                        print(f"[usb] 连接失败后释放了 {freed} 个遗留句柄", flush=True)
+                    if attempt == 2 or not _is_stale_usb_response(exc):
+                        break
+                    # A scope whose client died mid-transfer accepts writes but
+                    # never answers; the USBTMC CLEAR revives it, then retry.
+                    cleared = self._revive_usb()
+                    print(
+                        f"[usb] 设备无响应，已{'执行' if cleared else '尝试'}设备清除，重试连接",
+                        flush=True,
+                    )
+                    time.sleep(0.25)
+            self.state.connected = False
+            self.state.error = (
+                f"{type(last_exc).__name__}: {last_exc}" if last_exc else "unknown error"
+            )
+            if required and last_exc is not None:
+                raise last_exc
+            return False
 
     def close(self) -> None:
         with self.lock:
@@ -129,6 +313,28 @@ class ScopeService:
             "pid": f"0x{self.config.connection.pid:04X}",
             "platform": os_name(),
             "active": self.scope_info(),
+        }
+
+    def remote_control_url(self, ip: str = "") -> dict[str, Any]:
+        """Build the URL of the scope's built-in Web Control page.
+
+        The UI input takes precedence; otherwise the configured connection IP
+        is used.  Only IPv4 literals and simple hostnames are accepted so the
+        returned URL cannot be smuggled into a javascript:/data: scheme.
+        """
+        host = str(ip or self.config.connection.ip).strip()
+        if not host:
+            raise DhoCaptureError("未配置示波器 IP，请先在「设备连接」中填写 LAN IP")
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", host) or ".." in host:
+                raise DhoCaptureError(f"非法示波器地址: {host!r}") from None
+        return {
+            "ok": True,
+            "ip": host,
+            "url": f"http://{host}/",
+            "hint": "首次登录用户名 admin / 密码 rigol；进入后点左侧 Web Control",
         }
 
     def scan_connections(self) -> dict[str, Any]:
@@ -181,10 +387,25 @@ class ScopeService:
             if not conn.ip and conn.mode in ("lan", "socket"):
                 raise DhoCaptureError("LAN/socket mode requires an IP address")
 
-            transport, desc = make_transport(self.config)
-            transport.connect(desc)
-            info = identify(transport)
-            ensure_supported(info)
+            transport = None
+            try:
+                transport, desc = make_transport(self.config)
+                transport = MeteredTransport(transport, self.meter)
+                self.meter.reset()
+                transport.connect(desc)
+                info = identify(transport)
+                ensure_supported(info)
+            except Exception as exc:
+                # Same leak as connect(): a WinUSB handle that is never closed
+                # blocks every later open with ACCESS_DENIED.
+                if transport is not None:
+                    try:
+                        transport.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                self.state.connected = False
+                self.state.error = f"{type(exc).__name__}: {exc}"
+                raise
             self.transport = transport
             self.state.connected = True
             self.state.resource = desc
@@ -192,6 +413,9 @@ class ScopeService:
             self.state.model = info.model
             self.state.firmware = info.firmware
             self.state.error = ""
+            self.state.srate_hz = 0.0
+            self.state.srate_error = ""
+            self.state.srate_at = 0.0
             self.trigger_cfg = self.config.trigger
             return {
                 "ok": True,
@@ -199,8 +423,122 @@ class ScopeService:
                 "resource": desc,
                 "idn": info.raw,
                 "model": info.model,
-                "transport": type(transport).__name__,
+                "transport": transport.inner_type,
             }
+
+    # ----- USB reset --------------------------------------------------
+    def usb_diagnostics(self) -> dict[str, Any]:
+        """Explain the current USB state without opening a second handle."""
+        from .usb_transport import UsbTmcTransport
+
+        conn = self.config.connection
+        # While our own USB transport is live we legitimately own the interface,
+        # so probing it would only return ACCESS_DENIED and read like a fault.
+        # A LAN/socket session holds no USB handle at all, so it must still probe.
+        usb_active = self.transport is not None and self.state.resource.upper().startswith("USB")
+        if usb_active:
+            return {
+                "ok": True,
+                "entries": [],
+                "interface_count": 0,
+                "service_holds_handle": True,
+                "held_elsewhere": False,
+                "holder_hint": "",
+                "usable_here": True,
+                "live_channels": 1,
+                "note": "接口由本服务正常持有（连接正在使用中），无需处理。",
+            }
+        entries = UsbTmcTransport.diagnose(vid=conn.vid, pid=conn.pid)
+        live = UsbTmcTransport.live_channel_count()
+        open_here = [
+            e for e in entries
+            if e.get("ok") or e.get("win32_error") == 0
+        ]
+        # Two different owners produce the same ACCESS_DENIED: a stale handle
+        # leaked by a failed connect() in this very process, or another app.
+        leaked = live > 0
+        blocked = any(e.get("win32_error") == 5 for e in entries)
+        return {
+            "ok": True,
+            "entries": entries,
+            "interface_count": len(entries),
+            "service_holds_handle": leaked,
+            "held_elsewhere": blocked and not leaked,
+            "live_channels": live,
+            "holder_hint": (
+                f"本进程仍有 {live} 个未释放的 WinUSB 句柄（上次连接失败遗留），"
+                "点「USB 复位」即可清理并重连。"
+                if leaked and blocked else
+                ("接口已被另一个进程占用（Win32 error 5）。请关闭那个进程"
+                 "（常见是残留的 dho_capture 服务）后重试。"
+                 if blocked and not leaked else "")
+            ),
+            "usable_here": bool(open_here),
+        }
+
+    def reset_usb(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Release and re-acquire the USB device: the USB reset button.
+
+        Steps: (1) close our handle, (2) free any handle whose owner is gone,
+        (3) reconnect when the active mode is USB.  Nothing is sent to the
+        instrument except the *IDN? of a normal reconnect, so a running
+        acquisition is only disturbed if the mode is USB.
+        """
+        payload = payload or {}
+        reconnect = bool(payload.get("reconnect", True))
+        with self.lock:
+            before = self.usb_diagnostics()
+            steps: list[str] = []
+
+            if self.transport is not None:
+                # Deliberately no AbortPipe/ResetPipe here: on this firmware it
+                # can leave the instrument accepting writes but never answering.
+                # Dropping the handle and reconnecting is enough, and connect()
+                # issues a USBTMC CLEAR only if the probe actually fails.
+                try:
+                    self.transport.close()
+                    steps.append("handle_closed")
+                except Exception as exc:  # noqa: BLE001
+                    steps.append(f"close_failed:{type(exc).__name__}")
+                self.transport = None
+                self.state.connected = False
+            else:
+                steps.append("no_active_handle")
+
+            # Free handles whose owner is gone (failed connect) - otherwise the
+            # device stays locked and every reconnect reports ACCESS_DENIED.
+            from .usb_transport import UsbTmcTransport as _Usb
+
+            try:
+                freed = _Usb.force_close_all()
+                if freed:
+                    steps.append(f"orphan_handles_closed:{freed}")
+            except Exception as exc:  # noqa: BLE001
+                steps.append(f"orphan_cleanup_failed:{type(exc).__name__}")
+
+            # No forced device CLEAR here: connect() already tries a plain
+            # reconnect first and only revives the instrument when the probe
+            # itself fails.  Clearing a healthy device needlessly can leave it
+            # accepting writes but not answering (observed on this firmware).
+
+            after = self.usb_diagnostics()
+            result: dict[str, Any] = {
+                "ok": True,
+                "steps": steps,
+                "before": before,
+                "after": after,
+            }
+            if reconnect and self.config.connection.mode in ("usb", "auto"):
+                try:
+                    self.connect()
+                    result["reconnected"] = self.state.connected
+                    result["idn"] = self.state.idn
+                    if not self.state.connected:
+                        result["error"] = self.state.error
+                except Exception as exc:  # noqa: BLE001
+                    result["reconnected"] = False
+                    result["error"] = f"{type(exc).__name__}: {exc}"
+            return result
 
     def _require_transport(self):
         if self.transport is None:
@@ -213,8 +551,110 @@ class ScopeService:
     def trigger(self) -> TriggerController:
         return TriggerController(self._require_transport())
 
+    def _refresh_sample_rate(self, force: bool = False) -> None:
+        """Cache the hardware sample rate; never query during a recording."""
+        now = time.monotonic()
+        if not force and now - self.state.srate_at < 6.0:
+            return
+        if self.job.running and not force:
+            return
+        with self.lock:
+            if self.transport is None:
+                return
+            try:
+                text = self.transport.query(":ACQuire:SRATe?")
+                value = float(str(text).strip().split()[0])
+                if value > 0:
+                    self.state.srate_hz = value
+                    self.state.srate_error = ""
+                    self.state.srate_at = now
+            except Exception as exc:  # noqa: BLE001 - keep last good value
+                self.state.srate_error = f"{type(exc).__name__}: {exc}"
+
+    def set_waveform_mode(self, mode: str) -> dict[str, Any]:
+        canonical = next((m for m in VALID_MODES if m.upper() == str(mode).upper()), None)
+        if canonical is None:
+            raise DhoCaptureError(f"mode must be one of {VALID_MODES}")
+        self.waveform_mode = canonical
+        return {"ok": True, "mode": canonical}
+
+    def acquire_settings(self) -> dict[str, Any]:
+        """Read the acquisition settings that determine the effective rate."""
+        if self.state.connected:
+            self._refresh_sample_rate(force=True)
+        with self.lock:
+            transport = self._require_transport()
+            result: dict[str, Any] = {
+                "ok": True,
+                "mode": self.waveform_mode,
+                "srate_hz": self.state.srate_hz,
+            }
+            queries = {
+                "mdepth": (":ACQuire:MDEPth?", float),
+                "timebase_s": (":TIMebase:MAIN:SCALe?", float),
+                "device_mode": (":WAVeform:MODE?", str),
+                "points": (":WAVeform:POINts?", int),
+            }
+            for key, (cmd, cast) in queries.items():
+                try:
+                    value = transport.query(cmd)
+                    result[key] = cast(float(value) if cast is float else value)
+                except Exception:  # noqa: BLE001 - unsupported query on some firmware
+                    result[key] = None
+            return result
+
+    def set_sample_rate(self, hz: float) -> dict[str, Any]:
+        """Set the hardware sample rate via the timebase.
+
+        DHO924S ignores a direct ``:ACQuire:SRATe`` write; the rate is derived
+        from the horizontal scale.  On this model ``SRATe * SCALe ~= 62500``
+        until the analogue front-end cap is reached, so invert that relation
+        and always read the real value back for confirmation.
+        """
+        try:
+            target = float(hz)
+        except (TypeError, ValueError) as exc:
+            raise DhoCaptureError("srate_hz must be a positive number") from exc
+        if target <= 0:
+            raise DhoCaptureError("srate_hz must be a positive number")
+        with self.lock:
+            transport = self._require_transport()
+            factor = 62500.0  # DHO924S: SRATe * SCALe at the current setting
+            try:
+                cur_scale = float(transport.query(":TIMebase:MAIN:SCALe?"))
+                cur_srate = float(transport.query(":ACQuire:SRATe?"))
+                if cur_scale > 0 and cur_srate > 0:
+                    factor = cur_srate * cur_scale
+            except Exception:  # noqa: BLE001 - fall back to the measured default
+                pass
+            scale = max(2e-4, min(factor / target, 1000.0))
+            transport.write(f":TIMebase:MAIN:SCALe {scale:.9g}")
+            time.sleep(0.15)
+            actual = float(str(transport.query(":ACQuire:SRATe?")).strip().split()[0])
+            self.state.srate_hz = actual
+            self.state.srate_at = time.monotonic()
+            self.state.srate_error = ""
+            mdepth = 0.0
+            try:
+                mdepth = float(transport.query(":ACQuire:MDEPth?"))
+            except Exception:  # noqa: BLE001
+                pass
+            return {
+                "ok": True,
+                "requested_hz": round(target, 3),
+                "actual_hz": round(actual, 3),
+                "timebase_s": scale,
+                "mdepth": mdepth,
+                "clamped": abs(actual - target) / target > 0.05,
+                "srate": _format_sample_rate(actual),
+            }
+
     # ----- operations -------------------------------------------------
     def scope_info(self) -> dict[str, Any]:
+        if self.state.connected:
+            self._refresh_sample_rate()
+        byte_rate = self.meter.byte_rate() if self.transport is not None else 0.0
+        bps = byte_rate * 8.0
         return {
             "connected": self.state.connected,
             "resource": self.state.resource,
@@ -222,6 +662,13 @@ class ScopeService:
             "model": self.state.model,
             "firmware": self.state.firmware,
             "error": self.state.error,
+            "srate_hz": round(self.state.srate_hz, 3),
+            "srate": _format_sample_rate(self.state.srate_hz),
+            "srate_error": self.state.srate_error,
+            "bandwidth_bps": round(bps, 1),
+            "bandwidth": _format_bps(bps),
+            "byte_rate": round(byte_rate, 1),
+            "bytes_total": self.meter.total,
         }
 
     def preview(self, fmt: str = "PNG") -> bytes:
@@ -357,7 +804,7 @@ class ScopeService:
 
     # ----- recording --------------------------------------------------
     def start_screen_recording(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if self.job.thread is not None and self.job.thread.is_alive():
+        if self.job.running or (self.job.thread is not None and self.job.thread.is_alive()):
             raise DhoCaptureError("A recording is already running")
         with self.lock:
             self._require_transport()
@@ -366,6 +813,14 @@ class ScopeService:
         duration_s = float(payload.get("duration_s", self.config.record_screen.duration_s))
         fmt = str(payload.get("format", self.config.capture.format)).upper()
         wait_trigger = bool(payload.get("wait_trigger", self.config.record_screen.wait_trigger))
+        requested_mode = (
+            payload.get("mode") or payload.get("waveform_mode") or self.waveform_mode
+        )
+        wave_mode = self.set_waveform_mode(requested_mode)["mode"]
+        srate_result = None
+        if "srate_hz" in payload or "sample_rate_hz" in payload:
+            hz = payload.get("srate_hz", payload.get("sample_rate_hz"))
+            srate_result = self.set_sample_rate(hz)
         # Per-frame waveform capture; request may override the configured channels.
         if "waveform_channels" in payload:
             raw_ch = payload["waveform_channels"]
@@ -391,6 +846,7 @@ class ScopeService:
             session_dir=str(out_dir),
             running=True,
             started_at=time.time(),
+            waveform_mode=wave_mode,
         )
 
         def _run() -> None:
@@ -409,6 +865,7 @@ class ScopeService:
                     waveform_channels=wave_channels,
                     waveform_points=wave_points,
                     waveform_format=self.config.storage.format,
+                    waveform_mode=wave_mode,
                     capture_screen=capture_screen,
                 )
                 job.result = result
@@ -428,6 +885,8 @@ class ScopeService:
             "duration_s": duration_s,
             "waveform_channels": wave_channels,
             "waveform_points": wave_points,
+            "waveform_mode": wave_mode,
+            "srate": srate_result,
             "capture_screen": capture_screen,
         }
 
@@ -438,6 +897,7 @@ class ScopeService:
             "session_dir": job.session_dir,
             "frames": job.frames,
             "elapsed_s": round(time.time() - job.started_at, 1) if job.started_at else 0,
+            "waveform_mode": job.waveform_mode,
             "error": job.error,
         }
         if job.result is not None:
@@ -743,19 +1203,29 @@ CONSOLE_HTML = """<!doctype html>
  h1{font-size:15px;margin:0;font-weight:600}
  .dot{width:9px;height:9px;border-radius:50%;background:#8b949e}
  .dot.on{background:#3fb950}
+ .metric{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#7ee787;background:#0d1117;border:1px solid #30363d;border-radius:12px;padding:3px 9px;white-space:nowrap}
  main{display:grid;grid-template-columns:minmax(560px,1fr) 330px;gap:14px;padding:14px}
  .card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px}
  .card h2{font-size:13px;margin:0 0 10px;color:#8b949e;font-weight:600;text-transform:uppercase;letter-spacing:.4px}
  img{width:100%;border-radius:6px;background:#000;display:block}
  label{display:block;font-size:12px;color:#8b949e;margin:8px 0 3px}
  input,select{width:100%;padding:6px;border-radius:5px;border:1px solid #30363d;background:#0d1117;color:#e6edf3;font-size:12px;box-sizing:border-box}
- .row{display:flex;gap:8px}
+ .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+ .usbChip{font-size:11px;color:#8b949e;white-space:nowrap;padding:3px 7px;border-radius:10px;
+  border:1px solid #30363d;background:#0d1117}
+ .usbChip.ok{color:#3fb950;border-color:#238636}
+ .usbChip.warn{color:#d29922;border-color:#9e6a03}
+ .usbChip.bad{color:#f85149;border-color:#da3633}
  .row>*{flex:1}
  button{margin-top:8px;width:100%;padding:7px;border-radius:5px;border:1px solid #30363d;background:#21262d;color:#e6edf3;font-size:12px;cursor:pointer}
  button:hover{background:#30363d}
  button.primary{background:#1f6feb;border-color:#1f6feb}
+ button.headerBtn{width:auto;margin:0;padding:6px 12px;flex:0 0 auto}
  button.warn{background:#9e3b2e;border-color:#9e3b2e}
  button.sel{background:#1f6feb;border-color:#1f6feb}
+ button:disabled{opacity:.45;cursor:not-allowed}
+ button:disabled:hover{background:#21262d}
+ button.primary:disabled:hover{background:#1f6feb}
  pre{font-size:11px;background:#0d1117;padding:8px;border-radius:5px;overflow:auto;max-height:150px;margin:8px 0 0;color:#7ee787}
  .tabs{display:flex;gap:6px;margin-bottom:10px}
  .tabs button{margin:0}
@@ -784,6 +1254,9 @@ CONSOLE_HTML = """<!doctype html>
  .bar select{width:auto;padding:5px}
 </style></head><body>
 <header><span class="dot" id="dot"></span><h1>DHO924S 控制台</h1>
+<button class="headerBtn primary" onclick="openRemoteControl()" title="打开示波器内置 Web Control 远程桌面">远程控制</button>
+<span class="metric" id="srate" title="设备 :ACQuire:SRATe?">采样率 —</span>
+<span class="metric" id="bw" title="最近 5 秒 SCPI 载荷平均传输速率">带宽 —</span>
 <span id="idn" style="font-size:12px;color:#8b949e"></span></header>
 <main>
  <div>
@@ -797,7 +1270,7 @@ CONSOLE_HTML = """<!doctype html>
     <input id="connVid" value="0x1AB1" title="USB VID">
     <input id="connPid" value="0x044C" title="USB PID">
    </div>
-   <div class="row"><button onclick="listConnections()">扫描设备</button><button class="primary" onclick="applyConnection()">应用并连接</button></div>
+   <div class="row"><button onclick="listConnections()">扫描设备</button><button class="primary" onclick="applyConnection()">应用并连接</button><button onclick="resetUsb()" title="释放并重新打开 USB 设备句柄，清除停滞的 Bulk 管道">USB 复位</button><span id="usbState" class="usbChip" title="USB 设备句柄当前归属，由 GET /api/v1/usb/diagnostics 得出">USB —</span></div>
    <pre id="connOut">未连接。选择 USB 或填写 IP 后点「应用并连接」。</pre>
   </div>
   <div class="card"><h2>屏幕预览 / 波形数据</h2>
@@ -873,6 +1346,12 @@ CONSOLE_HTML = """<!doctype html>
   <div class="card"><h2>录制（波形数据）</h2>
    <div class="row"><div><label>间隔 (ms)</label><input id="interval" type="number" value="500"></div>
    <div><label>时长 (s)</label><input id="duration" type="number" value="10"></div></div>
+   <div class="row">
+    <div><label>取数模式</label><select id="recMode"><option value="NORMal">NORMal（连续）</option><option value="RAW">RAW（冻结全采样）</option></select></div>
+    <div><label>采样率 (Hz)</label><input id="recSrate" type="number" value="6250000"></div>
+    <div><label>点数</label><input id="recPoints" type="number" value="1000"></div>
+   </div>
+   <div class="row"><button onclick="applySrate()">应用采样率</button><button onclick="readAcquire()">读取采集设置</button></div>
    <label>波形通道（必录，至少保留一个；默认 CH1）</label>
    <div class="chbox">
     <label><input type="checkbox" id="rw1" checked> CH1</label>
@@ -881,11 +1360,12 @@ CONSOLE_HTML = """<!doctype html>
     <label><input type="checkbox" id="rw4"> CH4</label>
    </div>
    <div class="chbox"><label><input type="checkbox" id="recShot"> 同时录屏（每帧截图，默认关闭）</label></div>
-   <button class="primary" onclick="startRec()">开始录制</button>
-   <button onclick="stopRec()">停止录制</button>
+   <button id="btnStartRec" class="primary" onclick="startRec()">开始录制</button>
+   <button id="btnStopRec" disabled onclick="stopRec()">停止录制</button>
+   <pre id="recOut">未录制。开始后「开始录制」变灰、「停止录制」可用。</pre>
    <label>回放会话</label><select id="replaySession"><option value="">— 加载中 —</option></select>
    <div class="row"><button onclick="openReplay()">▶ 回放</button><button onclick="refreshReplaySessions()">刷新列表</button></div>
-   <pre id="recOut"></pre></div>
+   <pre id="replayOut"></pre></div>
   <div class="card"><h2>文件</h2><pre id="files"></pre></div>
  </div>
 </main>
@@ -1179,7 +1659,50 @@ async function applyConnection(){
   port:parseInt(document.getElementById('connPort').value)||5025,
   vid:hex(document.getElementById('connVid').value),
   pid:hex(document.getElementById('connPid').value)};
- out('connOut','连接中…');out('connOut',await post('/api/v1/connections',body));}
+ out('connOut','连接中…');out('connOut',await post('/api/v1/connections',body));usbState(true);}
+// 释放并重新打开 USB 设备句柄；若能重连则顺带恢复会话
+async function resetUsb(){
+ out('connOut','USB 复位中…');
+ try{
+  const d=await post('/api/v1/usb/reset',{reconnect:true});
+  const a=d.after||{},b=d.before||{};
+  out('connOut',{
+   steps:d.steps,reconnected:d.reconnected,idn:d.idn,error:d.error,
+   before:{接口数:b.interface_count,本进程持有句柄:b.service_holds_handle,被其他进程占用:b.held_elsewhere,可打开:b.usable_here},
+   after:{接口数:a.interface_count,本进程持有句柄:a.service_holds_handle,被其他进程占用:a.held_elsewhere,可打开:a.usable_here},
+   hint:a.holder_hint||b.holder_hint||undefined,
+   interfaces:a.entries});
+  if(d.reconnected)refresh();
+  usbState(true);
+ }catch(e){out('connOut','USB 复位失败：'+e.message);usbState(true);}}
+// 一行看懂当前 USB 状态：是我们在用、空闲可连、还是被别人占着
+let usbStateAt=0;
+async function usbState(force){
+ if(!force&&Date.now()-usbStateAt<10000)return;
+ usbStateAt=Date.now();
+ const el=document.getElementById('usbState');
+ try{
+  const d=await j('/api/v1/usb/diagnostics');
+  let text='USB —',cls='';
+  if(d.service_holds_handle){text='USB 正常（本服务在用）';cls='ok';}
+  else if(d.held_elsewhere){text='USB 被其他进程占用';cls='bad';}
+  else if(d.usable_here){text='USB 空闲，可连接';cls='warn';}
+  else if(!d.interface_count){text='USB 未发现设备';cls='';}
+  else {text='USB 未知';cls='warn';}
+  el.textContent=text;
+  el.className='usbChip '+cls;
+  el.title=(d.note||d.holder_hint||'')||('接口数 '+(d.interface_count||0));
+ }catch(e){el.textContent='USB 状态读取失败';el.className='usbChip warn';}}
+async function openRemoteControl(){
+ const ip=document.getElementById('connIp').value.trim();
+ try{
+  const d=await post('/api/v1/remote-control',{ip});
+  if(!d.ok)throw new Error(d.error||'无法获取远程控制地址');
+  const w=window.open(d.url,'dho924s-web-control','noopener,noreferrer');
+  if(!w)out('connOut','浏览器拦截了弹窗，请允许弹出窗口后重试：'+d.url);
+  else out('connOut','已打开示波器 Web Control：'+d.url+'\\n'+d.hint);
+ }catch(e){out('connOut','打开远程控制失败：'+e.message);}
+}
 
 // ---- 串口日志规则触发 ----
 const MATCHES=['contains','regex','equals','startswith','threshold'];
@@ -1238,12 +1761,44 @@ async function fire(){out('trigOut',await post('/api/v1/trigger/fire'));}
 async function waitTrigger(){
  out('trigOut','等待中...');
  out('trigOut',await post('/api/v1/trigger/wait',{source:document.getElementById('source').value,slope:document.getElementById('slope').value,level:parseFloat(document.getElementById('level').value),sweep:'SINGle',timeout_ms:10000}));refresh();}
+async function applySrate(){
+ const hz=parseFloat(document.getElementById('recSrate').value);
+ if(!(hz>0)){out('recOut',{error:'采样率必须为正数'});return;}
+ out('recOut',await post('/api/v1/acquire',{srate_hz:hz}));}
+async function readAcquire(){out('recOut',await j('/api/v1/acquire'));}
+let recBusy=false;
+function setRecordButtons(running,busy){
+ recBusy=!!busy;
+ const s=document.getElementById('btnStartRec'),t=document.getElementById('btnStopRec');
+ s.disabled=running||busy;t.disabled=!running||busy;
+ s.textContent=busy?'启动中…':(running?'录制中…':'开始录制');
+ t.textContent=busy?'停止中…':'停止录制';
+}
+async function syncRecordState(){
+ try{const r=await j('/api/v1/record/status');if(!recBusy)setRecordButtons(!!r.running,false);}catch(e){}
+}
 async function startRec(){
+ if(document.getElementById('btnStartRec').disabled)return;
  let chans=['CHANnel1','CHANnel2','CHANnel3','CHANnel4'].filter((c,i)=>document.getElementById('rw'+(i+1)).checked);
  if(!chans.length){chans=['CHANnel1'];document.getElementById('rw1').checked=true;}
  const shot=document.getElementById('recShot').checked;
- out('recOut',await post('/api/v1/record/screen/start',{interval_ms:parseInt(document.getElementById('interval').value),duration_s:parseFloat(document.getElementById('duration').value),waveform_channels:chans,capture_screen:shot}));}
-async function stopRec(){out('recOut',await post('/api/v1/record/screen/stop'));refreshReplaySessions();}
+ const hz=parseFloat(document.getElementById('recSrate').value);
+ const req={interval_ms:parseInt(document.getElementById('interval').value),duration_s:parseFloat(document.getElementById('duration').value),waveform_channels:chans,capture_screen:shot,mode:document.getElementById('recMode').value,waveform_points:parseInt(document.getElementById('recPoints').value)||1000};
+ if(hz>0)req.srate_hz=hz;
+ setRecordButtons(false,true);out('recOut','启动录制中…');
+ try{
+  const d=await post('/api/v1/record/screen/start',req);out('recOut',d);
+  setRecordButtons(!!d.ok,false);
+  if(d.ok)refreshReplaySessions();
+ }catch(e){out('recOut',{error:String(e)});setRecordButtons(false,false);}
+}
+async function stopRec(){
+ if(document.getElementById('btnStopRec').disabled)return;
+ setRecordButtons(true,true);out('recOut','停止中…');
+ try{out('recOut',await post('/api/v1/record/screen/stop'));}
+ catch(e){out('recOut',{error:String(e)});}
+ refreshReplaySessions();setRecordButtons(false,false);
+}
 // ----- 录屏回放 -----
 let RPLAY={sessions:[],cur:null,frames:[],idx:0,timer:null};
 async function refreshReplaySessions(){
@@ -1254,11 +1809,11 @@ async function refreshReplaySessions(){
   sel.innerHTML=RPLAY.sessions.length
    ?RPLAY.sessions.map((s,i)=>'<option value="'+i+'">'+s.name+' · '+s.frame_count+'帧 · '+s.started_at+'</option>').join('')
    :'<option value="">— 暂无录制会话 —</option>';
- }catch(e){out('recOut',{error:String(e)});}
+ }catch(e){out('replayOut',{error:String(e)});}
 }
 function openReplay(){
  const sel=document.getElementById('replaySession');
- if(sel.value===''||!RPLAY.sessions.length){out('recOut','没有可回放的录制会话，请先录制');return;}
+ if(sel.value===''||!RPLAY.sessions.length){out('replayOut','没有可回放的录制会话，请先录制');return;}
  const s=RPLAY.sessions[parseInt(sel.value)];
  RPLAY.cur=s;RPLAY.frames=s.frames||[];RPLAY.idx=0;
  document.getElementById('replayOverlay').classList.add('on');
@@ -1267,6 +1822,7 @@ function openReplay(){
  const meta=s.errors&&s.errors.length?('错误: '+s.errors.join('; ')):
   (s.stopped_early?'提前停止 · ':'')+'间隔 '+s.interval_ms+'ms · 时长 '+s.duration_s+'s · 格式 '+s.format;
  document.getElementById('replayMeta').textContent=meta;
+ out('replayOut','已加载 '+RPLAY.frames.length+' 帧，点「▶ 播放」或「下一帧」查看；关闭后可重新选择会话。');
  showReplayFrame();
 }
 // Parse a recorded waveform CSV (meta comments + index,time_s,voltage_v).
@@ -1361,8 +1917,15 @@ async function tick(){
  try{const s=await j('/api/v1/scope');
   document.getElementById('dot').className='dot'+(s.connected?' on':'');
   document.getElementById('idn').textContent=s.idn||s.error||'未连接';
+  const sr=document.getElementById('srate'), bw=document.getElementById('bw');
+  sr.textContent='采样率 '+(s.srate||'—');
+  sr.title=s.srate_error?('读取失败: '+s.srate_error):'设备 :ACQuire:SRATe?';
+  bw.textContent='带宽 '+(s.bandwidth||'—')+(s.byte_rate?' · '+s.byte_rate.toFixed(1)+' B/s':'');
+  bw.title='最近 5 秒 SCPI 载荷平均速率（含命令与波形数据）';
   if(currentTab==='shot'&&!document.hidden)refresh();
  }catch(e){}
+ await usbState();
+ await syncRecordState();
  try{const y=await j('/api/v1/serial/sync/status');
   if(y.running){document.getElementById('syPort').value=y.serial.port||'';
    document.getElementById('syBaud').value=y.serial.baudrate||115200;
@@ -1379,6 +1942,7 @@ j('/api/v1/connections').then(d=>{if(d.active&&d.active.connected){
  out('connOut','已连接: '+d.active.resource+'  ('+d.active.model+')');}}).catch(()=>{});
 j('/api/v1/files').then(f=>out('files',f.files.slice(-12))).catch(()=>{});
 refreshReplaySessions();
+syncRecordState();
 refreshSnaps(true);
 window.addEventListener('resize',()=>{if(currentTab==='wave'){drawWave();}});
 // Channel checkboxes: for a loaded session they filter the displayed traces
@@ -1454,6 +2018,19 @@ class Handler(BaseHTTPRequestHandler):
             self._json(500, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
     # ----- routing ----------------------------------------------------
+    def do_HEAD(self) -> None:  # noqa: N802
+        """Answer health probes (preview panels, uptime checks) without a body."""
+        path = urlparse(self.path).path
+        known = path in ("/", "/index.html") or path.startswith("/api/")
+        self.send_response(200 if known else 404)
+        self.send_header(
+            "Content-Type",
+            "text/html; charset=utf-8" if path in ("/", "/index.html") else "application/json",
+        )
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         path = parsed.path
@@ -1478,11 +2055,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/scope":
             self._json(200, {"ok": True, **self.service.scope_info()})
             return
+        if path == "/api/v1/acquire":
+            self._guard(lambda: self.service.acquire_settings())
+            return
         if path == "/api/v1/connections":
             self._guard(lambda: self.service.list_connections())
             return
         if path == "/api/v1/connections/scan":
             self._guard(lambda: self.service.scan_connections())
+            return
+        if path == "/api/v1/usb/diagnostics":
+            self._guard(lambda: self.service.usb_diagnostics())
             return
         if path == "/api/v1/serial/sync/status":
             self._guard(lambda: self.sync.status() if self.sync else {"ok": False, "error": "sync service unavailable"})
@@ -1591,6 +2174,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
+        if path == "/api/v1/acquire":
+            def _apply_acquire() -> dict[str, Any]:
+                body = self._body()
+                result: dict[str, Any] = {}
+                if "mode" in body:
+                    result.update(self.service.set_waveform_mode(str(body["mode"])))
+                if "srate_hz" in body or "sample_rate_hz" in body:
+                    hz = body.get("srate_hz", body.get("sample_rate_hz"))
+                    result.update(self.service.set_sample_rate(hz))
+                return {"ok": True, **self.service.acquire_settings(), **result}
+
+            self._guard(_apply_acquire)
+            return
         routes: dict[str, Callable[[dict[str, Any]], Any]] = {
             "/api/v1/capture": lambda b: self.service.capture(
                 str(b.get("format", "PNG")), str(b.get("filename", ""))
@@ -1608,6 +2204,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/v1/waveform/snapshot": self.service.waveform_snapshot,
             "/api/v1/waveform/sample": self.service.save_cursor_sample,
             "/api/v1/connections": self.service.configure_connection,
+            "/api/v1/usb/reset": self.service.reset_usb,
+            "/api/v1/remote-control": lambda b: self.service.remote_control_url(str(b.get("ip", ""))),
             "/api/v1/serial/sync/start": lambda b: self._sync_call("start", b),
             "/api/v1/serial/sync/stop": lambda b: self._sync_call("stop", b),
             "/api/v1/serial/sync/rules": lambda b: self._sync_call("set_rules", b),

@@ -113,7 +113,38 @@ class UsbTmcTransport:
         """Return whether at least one matching USB TMC device is reachable."""
         return bool(cls.list_resources(vid, pid, serial, timeout_ms))
 
+    @staticmethod
+    def diagnose(vid: int = DEFAULT_VID, pid: int = DEFAULT_PID) -> list[dict]:
+        """Explain per interface why USB enumeration did or did not succeed."""
+        if not native_usb_supported():
+            return [{"path": "", "ok": False, "error": "native USB only on Windows"}]
+        try:
+            return WinUsbChannel.diagnose(vid=vid, pid=pid)
+        except Exception as exc:  # noqa: BLE001 - diagnostics must never raise
+            return [{"path": "", "ok": False, "error": f"{type(exc).__name__}: {exc}"}]
+
     # ----- lifecycle -------------------------------------------------
+    def _explain_absent(self) -> str:
+        """Build a failure message that names the real cause when we can see it."""
+        head = f"No USB TMC device found (VID {self.vid:04X}, PID {self.pid:04X})."
+        entries = self.diagnose(vid=self.vid, pid=self.pid)
+        denied = [e for e in entries if e.get("win32_error") == 5]
+        if denied:
+            return (
+                f"{head} 设备本身存在，但接口句柄已被占用（Win32 error 5 "
+                "ACCESS_DENIED）——通常是有另一个进程（多为残留的 dho_capture "
+                "服务）仍打开着它。关闭该进程或点「USB 复位」释放句柄即可，"
+                "不需要重装驱动。"
+            )
+        if any(e.get("ok") for e in entries):
+            return f"{head} 接口可打开，但没有可用的 Bulk-IN/Bulk-OUT 端点。"
+        if not entries:
+            return (
+                f"{head} 系统里没有该 VID/PID 的 WinUSB 接口：请检查 USB 线、"
+                "设备是否上电，并在干扰仪上用 Zadig 把接口绑定到 WinUSB。"
+            )
+        return head
+
     def connect(self, resource: str = "") -> None:
         """Connect to the first matching USB TMC device.
 
@@ -132,11 +163,7 @@ class UsbTmcTransport:
 
         channels = self._discover(self.vid, self.pid, self.serial, self.timeout_ms)
         if not channels:
-            raise ScopeNotConnectedError(
-                f"No USB TMC device found (VID {self.vid:04X}, PID {self.pid:04X}). "
-                "Check the USB cable and driver: on Windows bind the USB DEVICE "
-                "interface to WinUSB (e.g. with Zadig), or install pyvisa + pyvisa-py."
-            )
+            raise ScopeNotConnectedError(self._explain_absent())
         self._channel = channels[0]
         for extra in channels[1:]:
             extra.close()
@@ -159,6 +186,71 @@ class UsbTmcTransport:
             self._channel = None
             self._session = None
         self._buffer = b""
+
+    def reset(self) -> None:
+        """Local USB reset: abort pending I/O and clear halted bulk pipes.
+
+        Deliberately does NOT issue a USBTMC CLEAR: running that on a live
+        session makes the DHO924S accept writes but never answer them again.
+        The device-level CLEAR belongs in :meth:`device_clear`, on a fresh
+        handle, after this transport has been closed.
+        """
+        if self._channel is None:
+            raise ScopeNotConnectedError("USB TMC transport is not connected")
+        resetter = getattr(self._channel, "reset_pipes", None)
+        if not callable(resetter):
+            raise ScopeNotConnectedError("This USB channel does not support reset")
+        resetter()
+        self._buffer = b""
+        if self._session is not None:
+            self._session._raw.clear()
+
+    @classmethod
+    def device_clear(cls, vid: int = DEFAULT_VID, pid: int = DEFAULT_PID,
+                     timeout_ms: int = 2500) -> bool:
+        """Revive a wedged instrument with the USBTMC CLEAR sequence.
+
+        Opens a throwaway handle, issues INITIATE_CLEAR + CHECK_CLEAR_STATUS,
+        drops the noise it leaves on Bulk-IN with a pipe reset, then closes.
+        This is what restores a Bulk-OUT pipe stuck by an interrupted transfer,
+        and it must never run on a live session (see :meth:`reset`).
+        """
+        if not native_usb_supported():
+            return False
+        channels = cls._discover(vid, pid, "", timeout_ms)
+        if not channels:
+            return False
+        cleared = False
+        for channel in channels:
+            try:
+                clearer = getattr(channel, "device_clear", None)
+                if callable(clearer) and clearer():
+                    cleared = True
+                    resetter = getattr(channel, "reset_pipes", None)
+                    if callable(resetter):
+                        resetter()
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+            finally:
+                try:
+                    channel.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        return cleared
+
+    @classmethod
+    def force_close_all(cls) -> int:
+        """Release every WinUSB handle this process still owns.
+
+        A connect() that fails after opening the interface can leave a handle
+        with no reachable owner; only this can free it without exiting.
+        """
+        return WinUsbChannel.close_all()
+
+    @classmethod
+    def live_channel_count(cls) -> int:
+        """How many WinUSB handles this process currently holds."""
+        return WinUsbChannel.live_channels()
 
     @property
     def resource_name(self) -> str:

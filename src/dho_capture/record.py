@@ -24,7 +24,7 @@ from typing import Any, Callable, Protocol
 from .errors import DhoCaptureError
 from .screenshot import capture_image
 from .trigger import TriggerController
-from .waveform import read_waveform, write_waveform
+from .waveform import VALID_MODES, read_waveform, write_waveform
 
 
 class CaptureTransport(Protocol):
@@ -52,6 +52,7 @@ class RecordResult:
     stopped_early: bool = False
     errors: list[str] = field(default_factory=list)
     capture_screen: bool = True
+    waveform_mode: str = "NORMal"
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -64,6 +65,7 @@ class RecordResult:
             "effective_fps": round(self.effective_fps, 2),
             "wait_trigger": self.wait_trigger,
             "capture_screen": self.capture_screen,
+            "waveform_mode": self.waveform_mode,
             "stopped_early": self.stopped_early,
             "errors": self.errors,
         }
@@ -88,6 +90,7 @@ def record_screen(
     waveform_channels: list[str] | None = None,
     waveform_points: int = 1000,
     waveform_format: str = "csv",
+    waveform_mode: str = "NORMal",
     capture_screen: bool = True,
 ) -> RecordResult:
     """Record waveform samples (and optionally screenshots) on a timer.
@@ -108,6 +111,10 @@ def record_screen(
     fmt = fmt.upper()
     wave_fmt = waveform_format.lower().lstrip(".")
     wave_channels = list(waveform_channels or [])
+    mode = next((m for m in VALID_MODES if m.upper() == str(waveform_mode).upper()), None)
+    if mode is None:
+        raise DhoCaptureError(f"waveform_mode must be one of {VALID_MODES}")
+    raw_mode = mode == "RAW"
     wave_dir = out / "waveforms"
     if wave_channels:
         wave_dir.mkdir(parents=True, exist_ok=True)
@@ -135,7 +142,7 @@ def record_screen(
             # 与 HTTP 轮询并发访问同一设备会导致底层崩溃（WinError 10053 / 段错误）。
             # 帧间 sleep 不持锁，页面查询仍可穿插。
             with lock if lock is not None else nullcontext():
-                if wait_trigger:
+                if wait_trigger and not raw_mode:
                     if trigger is None:
                         raise DhoCaptureError("wait_trigger requires a TriggerController")
                     trigger.single()
@@ -143,32 +150,46 @@ def record_screen(
                 else:
                     status = trigger.status() if trigger is not None else ""
 
-                payload = capture_image(transport, fmt) if capture_screen else b""
-                # Read waveform samples in the same exclusive device window as
-                # the screenshot. A failure here must not discard the screenshot.
                 wave_files: list[dict[str, Any]] = []
                 wave_errors: list[str] = []
-                for channel in wave_channels:
-                    try:
-                        wf = read_waveform(
-                            transport,
-                            channel=channel,
-                            mode="NORMal",
-                            fmt="WORD",
-                            points=waveform_points,
-                        )
-                        wname = f"wave_{seq:06d}_{channel.replace('CHANnel', 'CH').lower()}.{wave_fmt}"
-                        write_waveform(wf, wave_dir / wname, wave_fmt)
-                        wave_files.append(
-                            {
-                                "channel": channel,
-                                "file": f"waveforms/{wname}",
-                                "points": len(wf),
-                                "xincrement": wf.preamble.xincrement,
-                            }
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        wave_errors.append(f"{channel}: {type(exc).__name__}: {exc}")
+                if raw_mode:
+                    # RAW reads need frozen memory. Never leave the device in
+                    # STOP if a waveform or screenshot read fails half-way.
+                    if trigger is not None:
+                        trigger.stop()
+                    else:
+                        transport.write(":STOP")
+                try:
+                    payload = capture_image(transport, fmt) if capture_screen else b""
+                    # Read waveform samples in the same exclusive device window as
+                    # the screenshot. A failure here must not discard the screenshot.
+                    for channel in wave_channels:
+                        try:
+                            wf = read_waveform(
+                                transport,
+                                channel=channel,
+                                mode=mode,
+                                fmt="WORD",
+                                points=waveform_points,
+                            )
+                            wname = f"wave_{seq:06d}_{channel.replace('CHANnel', 'CH').lower()}.{wave_fmt}"
+                            write_waveform(wf, wave_dir / wname, wave_fmt)
+                            wave_files.append(
+                                {
+                                    "channel": channel,
+                                    "file": f"waveforms/{wname}",
+                                    "points": len(wf),
+                                    "xincrement": wf.preamble.xincrement,
+                                }
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            wave_errors.append(f"{channel}: {type(exc).__name__}: {exc}")
+                finally:
+                    if raw_mode:
+                        if trigger is not None:
+                            trigger.run()
+                        else:
+                            transport.write(":RUN")
             name = _frame_name(seq, fmt) if capture_screen else None
             if name is not None:
                 (out / name).write_bytes(payload)
@@ -180,6 +201,7 @@ def record_screen(
                 "elapsed_ms": int((time.monotonic() - frame_start) * 1000),
                 "saved_at": _now(),
                 "waveforms": wave_files,
+                "waveform_mode": mode,
             }
             if wave_errors:
                 entry["waveform_errors"] = wave_errors
@@ -215,6 +237,7 @@ def record_screen(
         stopped_early=stopped_early,
         errors=errors,
         capture_screen=capture_screen,
+        waveform_mode=mode,
     )
     summary = {
         **result.as_dict(),

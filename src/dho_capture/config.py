@@ -40,6 +40,7 @@ class RecordScreenConfig:
     # this list is empty; the CLI record-screen keeps its screenshot behavior.
     waveform_channels: list[str] = field(default_factory=list)
     waveform_points: int = 1000
+    waveform_mode: str = "NORMal"  # NORMal | RAW
 
 
 @dataclass
