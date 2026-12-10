@@ -295,7 +295,11 @@ class ScopeService:
             )
             ctrl = self.trigger()
             cmds = ctrl.apply(cfg)
+            # Keep the config object in sync: SerialSyncService pre-arms from
+            # ``config.trigger`` when a session starts, so a GUI edit must be
+            # visible there too, not only on this attribute.
             self.trigger_cfg = cfg
+            self.config.trigger = cfg
             return {"ok": True, "commands": cmds, "state": ctrl.read_state().as_dict()}
 
     def fire_trigger(self) -> dict[str, Any]:
@@ -335,6 +339,7 @@ class ScopeService:
                     )
                     ctrl.apply(cfg)
                     self.trigger_cfg = cfg
+                    self.config.trigger = cfg
             status = ctrl.arm_and_wait(timeout_ms=timeout_ms)
             payload_bytes = capture_image(self._require_transport(), fmt)
             out_dir = Path(self.config.http.output_root)
@@ -760,11 +765,15 @@ CONSOLE_HTML = """<!doctype html>
  .chbox{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:12px}
  .chbox label{margin:0;white-space:nowrap;color:#e6edf3}
  .chbox input{width:auto}
- .ruleRow{display:flex;gap:4px;margin:5px 0}
- .ruleRow input,.ruleRow select{min-width:0;font-size:11px;padding:4px}
- .ruleRow input[type=text]{flex:1.4}.ruleRow input[type=number]{flex:.5}
- .ruleRow button{width:auto;margin:0;padding:4px 7px;flex:0 0 auto}
- .mini{font-size:10px;color:#8b949e}
+ .ruleHead,.ruleRow{display:grid;grid-template-columns:58px 86px minmax(60px,1fr) 22px;gap:4px;align-items:center;margin:5px 0}
+ .ruleHead{font-size:10px;color:#8b949e;margin:8px 0 2px}
+ .ruleRow input,.ruleRow select{min-width:0;width:100%;font-size:11px;padding:4px}
+ .ruleRow button{width:22px;margin:0;padding:3px 0}
+ .caseLbl{display:flex;align-items:center;gap:4px;margin:0;white-space:nowrap;font-size:11px;color:#e6edf3}
+ .caseLbl input{width:auto;margin:0;padding:0}
+ .commonRow{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:11px}
+ .commonRow select{max-width:168px}.commonRow input[type=number]{width:72px}
+ .mini{font-size:10px;color:#8b949e;line-height:1.5;margin:4px 0}
  .overlay{position:fixed;inset:0;background:rgba(0,0,0,.82);display:none;z-index:50;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:18px}
  .overlay.on{display:flex}
  .overlay img{width:auto;max-width:min(94vw,1100px);max-height:70vh;object-fit:contain;border-radius:6px}
@@ -839,9 +848,25 @@ CONSOLE_HTML = """<!doctype html>
   <div class="card"><h2>串口日志规则触发（证据链）</h2>
    <label>串口端口 / 波特率</label>
    <div class="row"><input id="syPort" placeholder="COM5"><input id="syBaud" type="number" value="115200"></div>
-   <label>规则（名称 / 匹配 / 关键字或正则 / 动作 / 冷却ms）</label>
+   <label>采集模式（命中后怎么冻结波形）</label>
+   <select id="syMode" title="freeze=启动时预置触发并连续采集，命中即 STOP；rearm=命中后才武装单次触发">
+    <option value="freeze">freeze（推荐）— 启动时预置触发并连续采集，命中即冻结</option>
+    <option value="rearm">rearm — 命中后才武装单次触发，抓下一个触发事件</option>
+   </select>
+   <div class="mini">freeze 用预触发缓冲保住日志那一刻的波形；要求时基窗口大于「命中→冻结」延迟（约 0.1~0.5 s），建议 ≥ 200 ms/div。rearm 抓的是日志之后的另一个事件，与日志无时间关联。</div>
+   <label class="caseLbl" title="证据写完并算完哈希后再 :RUN，保证连续命中每次都是新波形"><input type="checkbox" id="syResume" checked> 抓拍完成后自动恢复采集（连续抓拍必开）</label>
+   <label>规则公共设置（对所有规则生效，不必每条重复填）</label>
+   <div class="commonRow">
+    <select id="syAction" title="所有规则命中后执行的动作"><option value="trigger_capture">trigger_capture（完整证据链）</option><option value="capture">capture（仅截图）</option><option value="record_screen">record_screen（多帧）</option></select>
+    <label class="caseLbl" title="勾选后不区分大小写"><input type="checkbox" id="syIgnoreCase"> 忽略大小写</label>
+    <label class="caseLbl">冷却ms <input id="syCool" type="number" value="2000" min="0" title="每条规则各自的冷却时间"></label>
+   </div>
+   <div class="mini">多条规则是「或」关系：任意一条命中即抓拍；同一行日志同时命中多条会抓拍多次，请用互斥的关键字避免重复。关键字/正则针对每一行串口日志文本，不是下面的测试样例。</div>
+   <div class="ruleHead"><span>名称</span><span>匹配方式</span><span>关键字/正则</span><span></span></div>
    <div id="ruleRows"></div>
    <button onclick="addRule()">+ 添加规则</button>
+   <label>测试匹配（不接设备、不开串口也能验证规则）</label>
+   <div class="row"><input id="sySample" placeholder="粘贴一行样例日志，如 [12:00] ERROR=0x0001 code=5"><button onclick="testRules()">测试匹配</button></div>
    <div class="row"><button class="primary" onclick="syncStart()">启动联动</button><button class="warn" onclick="syncStop()">停止并生成报告</button></div>
    <div class="row"><button onclick="syncReport()">打开证据报告</button><button onclick="syncVerify()">链校验</button></div>
    <pre id="syncOut">未启动。配置规则后点「启动联动」。</pre></div>
@@ -1161,25 +1186,43 @@ const MATCHES=['contains','regex','equals','startswith','threshold'];
 const ACTIONS=['trigger_capture','capture','record_screen'];
 let ruleSeq=0;
 function addRule(r){
- r=r||{name:'rule'+(++ruleSeq),match:'contains',pattern:'ERROR|FAULT',action:'trigger_capture',cooldown_ms:2000};
+ r=r||{name:'rule'+(++ruleSeq),match:'contains',pattern:'ERROR=0x0001'};
  const box=document.getElementById('ruleRows');const d=document.createElement('div');d.className='ruleRow';
  d.innerHTML='<input type="text" class="rName" value="'+r.name+'" title="规则名">'+
   '<select class="rMatch">'+MATCHES.map(m=>'<option'+(m===r.match?' selected':'')+'>'+m+'</option>').join('')+'</select>'+
-  '<input type="text" class="rPattern" value="'+String(r.pattern).replace(/"/g,'&quot;')+'" title="关键字或正则">'+
-  '<select class="rAction">'+ACTIONS.map(a=>'<option'+(a===r.action?' selected':'')+'>'+a+'</option>').join('')+'</select>'+
-  '<input type="number" class="rCool" value="'+(r.cooldown_ms||2000)+'" title="冷却ms">'+
-  '<button onclick="this.parentNode.remove()">×</button>';
+  '<input type="text" class="rPattern" value="'+String(r.pattern).replace(/"/g,'&quot;')+'" title="针对每行日志文本的关键字或正则">'+
+  '<button onclick="this.parentNode.remove()" title="删除此规则">×</button>';
  box.appendChild(d);}
 function collectRules(){
+ // Action / case flag / cooldown are global: one choice for every rule.
+ const action=document.getElementById('syAction').value;
+ const cs=!document.getElementById('syIgnoreCase').checked;
+ const cool=parseInt(document.getElementById('syCool').value)||0;
  return Array.from(document.querySelectorAll('#ruleRows .ruleRow')).map(d=>({
-  name:d.querySelector('.rName').value,match:d.querySelector('.rMatch').value,
-  pattern:d.querySelector('.rPattern').value,action:d.querySelector('.rAction').value,
-  cooldown_ms:parseInt(d.querySelector('.rCool').value)||2000,enabled:true}));}
+  name:d.querySelector('.rName').value.trim(),match:d.querySelector('.rMatch').value,
+  pattern:d.querySelector('.rPattern').value,action:action,
+  cooldown_ms:cool,case_sensitive:cs,enabled:true}));}
+async function testRules(){
+ const rules=collectRules();
+ if(!rules.length){out('syncOut','请先添加规则');return;}
+ const sample=document.getElementById('sySample').value;
+ const lines=await Promise.all(rules.map(async r=>{
+  try{
+   const d=await post('/api/v1/serial/sync/rules/test',{
+    pattern:r.pattern,match:r.match,sample:sample,
+    case_sensitive:r.case_sensitive,params:{}});
+   return r.name+' ['+r.match+' / '+r.pattern+'] → '+(d.matched?'命中 ✔':'未命中')+
+    (r.case_sensitive?'':' （忽略大小写）');
+  }catch(e){return r.name+' → 测试失败: '+e;}
+ }));
+ out('syncOut','样例日志: '+(sample||'(空)')+String.fromCharCode(10)+lines.join(String.fromCharCode(10)));}
 async function syncStart(){
  const rules=collectRules();
  if(!rules.length){out('syncOut','请至少添加一条规则');return;}
  const body={port:document.getElementById('syPort').value.trim(),
-  baudrate:parseInt(document.getElementById('syBaud').value)||115200,rules:rules};
+  baudrate:parseInt(document.getElementById('syBaud').value)||115200,
+  capture_mode:document.getElementById('syMode').value,rules:rules,
+  resume_after_capture:document.getElementById('syResume').checked};
  const applied=await post('/api/v1/serial/sync/rules',{rules:rules});
  if(!applied.ok){out('syncOut',applied);return;}
  out('syncOut','启动中…');out('syncOut',await post('/api/v1/serial/sync/start',body));}
@@ -1328,6 +1371,9 @@ async function tick(){
     lines:y.serial.lines,dropped:y.serial.dropped});}
  }catch(e){}
 }
+// Seed one editable example rule so the panel is usable without any setup.
+addRule({name:'err',match:'contains',pattern:'ERROR|FAULT',action:'trigger_capture',
+         cooldown_ms:2000,case_sensitive:false});
 setInterval(tick,3000);tick();
 j('/api/v1/connections').then(d=>{if(d.active&&d.active.connected){
  out('connOut','已连接: '+d.active.resource+'  ('+d.active.model+')');}}).catch(()=>{});
@@ -1497,6 +1543,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.sync.test_rule(
                 str(payload.get("pattern", "")), str(payload.get("match", "contains")),
                 str(payload.get("sample", "")), dict(payload.get("params") or {}),
+                bool(payload.get("case_sensitive", True)),
             )
         if action in ("report", "verify"):
             from .report import write_report

@@ -31,6 +31,11 @@ class HitEvent:
     waveform_points: int = 0
     image: str = ""
     image_sha256: str = ""
+    #: freeze = immediate :STOP on hit; rearm = legacy :SINGle after hit.
+    capture_mode: str = ""
+    #: record_screen action: relative paths of the captured frames.
+    frames: list[str] = field(default_factory=list)
+    frame_sha256s: list[str] = field(default_factory=list)
     trigger_status: str = ""
     t_trig_rel_us: float | None = None
     align_method: str = "causal"

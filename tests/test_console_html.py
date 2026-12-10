@@ -1,0 +1,103 @@
+"""Guard the inline console script against Python-string escaping accidents.
+
+``CONSOLE_HTML`` is a plain Python string.  A JS ``"\\n"`` written in the source
+therefore reaches the browser as a *real* newline, splitting a string literal
+across lines.  That is a fatal ``SyntaxError`` for the whole ``<script>`` block:
+every onclick handler silently stops working (the "波形数据 tab does nothing"
+bug of 2026-12-10).  pytest never executes the JS, so keep an explicit guard.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+
+import pytest
+
+from dho_capture.server import CONSOLE_HTML
+
+
+def _script() -> str:
+    match = re.search(r"<script>(.*)</script>", CONSOLE_HTML, re.S)
+    assert match, "console HTML has no inline <script> block"
+    return match.group(1)
+
+
+def test_inline_script_has_no_raw_control_chars():
+    """A raw CR/tab in the JS means a Python escape leaked through."""
+    js = _script()
+    assert "\r" not in js, "raw carriage return in inline JS"
+    assert "\t" not in js, "raw tab in inline JS (Python '\\t' leaked into the script)"
+
+
+def test_inline_script_parses():
+    """Parse with node when available; otherwise fall back to a quote check."""
+    js = _script()
+    node = shutil.which("node")
+    if node:
+        import pathlib
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "console.js"
+            path.write_text(js, encoding="utf-8")
+            proc = subprocess.run(
+                [node, "--check", str(path)], capture_output=True, text=True
+            )
+        assert proc.returncode == 0, f"node --check failed:\n{proc.stderr[-2000:]}"
+        return
+
+    # No node: a string literal split across lines leaves an odd quote count.
+    for lineno, line in enumerate(js.split("\n"), 1):
+        stripped = line.strip()
+        if stripped.startswith("//"):
+            continue
+        if line.count("'") % 2 or line.count('"') % 2:
+            pytest.fail(
+                f"unbalanced quote at script line {lineno}: {stripped[:120]}"
+            )
+
+
+def test_required_console_functions_exist():
+    """The tabs and panels depend on these; a broken block removes them all."""
+    js = _script()
+    for name in (
+        "function switchTab",
+        "function refreshSnaps",
+        "function loadSession",
+        "function addRule",
+        "function collectRules",
+        "function testRules",
+        "function syncStart",
+        "function applyConnection",
+    ):
+        assert name in js, f"missing {name}() in console script"
+
+
+def test_serial_panel_has_mode_and_resume_controls():
+    """The two switches that decide capture semantics must stay reachable."""
+    assert 'id="syMode"' in CONSOLE_HTML
+    assert 'id="syResume"' in CONSOLE_HTML
+    # syncStart must actually send both; a control that is not read is a lie.
+    start = CONSOLE_HTML.split("function syncStart", 1)[1]
+    start = start.split("function syncStop", 1)[0]
+    assert "syMode" in start
+    assert "syResume" in start
+
+
+def test_serial_rules_use_global_action_case_and_cooldown():
+    """Per-rule duplicate dropdowns were the source of the UI ambiguity."""
+    for control in ("syAction", "syIgnoreCase", "syCool"):
+        assert f'id="{control}"' in CONSOLE_HTML, f"missing global {control}"
+    assert "多条规则是「或」关系" in CONSOLE_HTML
+
+    js = _script()
+    assert 'class="rPattern"' in js
+    assert "关键字/正则" in CONSOLE_HTML
+    collect = js.split("function collectRules", 1)[1]
+    collect = collect.split("async function testRules", 1)[0]
+    for control in ("syAction", "syIgnoreCase", "syCool"):
+        assert control in collect, f"collectRules ignores {control}"
+    assert "rAction" not in collect
+    assert "rCase" not in collect

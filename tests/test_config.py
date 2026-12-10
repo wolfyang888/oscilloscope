@@ -51,3 +51,33 @@ def test_invalid_section_key(tmp_path):
     p.write_text("[capture]\nunknown_key = 1\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="Invalid keys"):
         load_config(p)
+
+
+def test_serial_sync_capture_defaults():
+    """freeze + prearm + resume is the safe trio; resume must be on by default."""
+    cfg = load_config(EXAMPLE)
+    sync = cfg.serial.sync
+    assert sync.capture_mode == "freeze"
+    assert sync.prearm is True
+    assert sync.resume_after_capture is True
+
+
+def test_serial_sync_resume_can_be_disabled(tmp_path):
+    p = tmp_path / "c.toml"
+    p.write_text("[serial.sync]\nresume_after_capture = false\n", encoding="utf-8")
+    assert load_config(p).serial.sync.resume_after_capture is False
+
+
+def test_serial_sync_capture_defaults():
+    """freeze + prearm + resume is the safe trio; resume must be on by default."""
+    cfg = load_config(EXAMPLE)
+    sync = cfg.serial.sync
+    assert sync.capture_mode == "freeze"
+    assert sync.prearm is True
+    assert sync.resume_after_capture is True
+
+
+def test_serial_sync_resume_can_be_disabled(tmp_path):
+    p = tmp_path / "c.toml"
+    p.write_text("[serial.sync]\nresume_after_capture = false\n", encoding="utf-8")
+    assert load_config(p).serial.sync.resume_after_capture is False

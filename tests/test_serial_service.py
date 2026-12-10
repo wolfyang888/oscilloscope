@@ -100,3 +100,63 @@ def test_set_rules_and_test_rule(tmp_path):
     assert sync.test_rule("FAULT|ERR", "contains", "got FAULT here")["matched"] is True
     assert sync.test_rule("FAULT", "contains", "all good")["matched"] is False
     assert sync.test_rule(r"code=(\d+)", "regex", "code=42")["groups"] == ["42"]
+
+
+def test_resume_scope_wired_only_for_freeze(tmp_path):
+    """freeze + resume_after_capture must hand the worker a resume hook."""
+    sync, scope, config = _sync(tmp_path)
+    sync._transport = scope
+    sync.store = None
+    sync_cfg = config.serial.sync
+
+    assert sync_cfg.resume_after_capture is True
+    assert sync._build_deps(sync_cfg).resume_scope is not None
+
+    sync_cfg.resume_after_capture = False
+    assert sync._build_deps(sync_cfg).resume_scope is None
+
+    sync_cfg.resume_after_capture = True
+    sync_cfg.capture_mode = "rearm"
+    assert sync._build_deps(sync_cfg).resume_scope is None
+
+
+def test_apply_trigger_and_run_coerces_single_sweep(tmp_path):
+    """A SINGle sweep left armed would keep the screen frozen; freeze needs AUTO."""
+    sync, scope, config = _sync(tmp_path)
+    sync._transport = scope
+    config.trigger.sweep = "SINGle"
+    cmds = sync._apply_trigger_and_run()
+    assert cmds[-1] == ":RUN"
+    assert ":TRIGger:SWEep AUTO" in cmds
+    assert ":RUN" in [w.upper() for w in scope.writes]
+    assert all(";" not in c for c in cmds)
+
+
+def test_resume_scope_wired_only_for_freeze(tmp_path):
+    """freeze + resume_after_capture must hand the worker a resume hook."""
+    sync, scope, config = _sync(tmp_path)
+    sync._transport = scope
+    sync.store = None
+    sync_cfg = config.serial.sync
+
+    assert sync_cfg.resume_after_capture is True
+    assert sync._build_deps(sync_cfg).resume_scope is not None
+
+    sync_cfg.resume_after_capture = False
+    assert sync._build_deps(sync_cfg).resume_scope is None
+
+    sync_cfg.resume_after_capture = True
+    sync_cfg.capture_mode = "rearm"
+    assert sync._build_deps(sync_cfg).resume_scope is None
+
+
+def test_apply_trigger_and_run_coerces_single_sweep(tmp_path):
+    """A SINGle sweep left armed would keep the screen frozen; freeze needs AUTO."""
+    sync, scope, config = _sync(tmp_path)
+    sync._transport = scope
+    config.trigger.sweep = "SINGle"
+    cmds = sync._apply_trigger_and_run()
+    assert cmds[-1] == ":RUN"
+    assert ":TRIGger:SWEep AUTO" in cmds
+    assert ":RUN" in [w.upper() for w in scope.writes]
+    assert all(";" not in c for c in cmds)

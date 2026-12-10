@@ -21,8 +21,8 @@ from .png_meta import read_text
 CORRELATION_COLUMNS = [
     "event_id", "seq", "mono_ns", "wall_iso", "line_no", "rule", "action", "line",
     "waveform", "waveform_sha256", "waveform_points", "image", "image_sha256",
-    "trigger_status", "t_trig_rel_us", "align_method", "align_error_us",
-    "cross_check", "digest", "error",
+    "trigger_status", "capture_mode", "t_trig_rel_us", "align_method", "align_error_us",
+    "frame_count", "cross_check", "digest", "error",
 ]
 
 
@@ -54,6 +54,8 @@ def build_correlation_csv(records: list[dict[str, Any]]) -> str:
             "image": rec.get("image", ""),
             "image_sha256": rec.get("image_sha256", ""),
             "trigger_status": rec.get("trigger_status", ""),
+            "capture_mode": rec.get("capture_mode", ""),
+            "frame_count": len(rec.get("frames") or []),
             "t_trig_rel_us": rec.get("t_trig_rel_us", ""),
             "align_method": rec.get("align_method", ""),
             "align_error_us": rec.get("align_error_us", ""),
@@ -111,6 +113,23 @@ def verify_session(store: SessionStore) -> dict[str, Any]:
                 if eid and img_path.suffix.lower() == ".png":
                     if read_text(img_path.read_bytes(), "event_id") != eid:
                         issues.append({"kind": "image_self_desc", "event_id": eid})
+
+        # record_screen burst: every frame must exist, hash-match and carry
+        # the parent event_id.
+        frames = rec.get("frames") or []
+        hashes = rec.get("frame_sha256s") or []
+        if len(frames) != len(hashes):
+            issues.append({"kind": "frame_hash_count", "event_id": eid})
+        for rel, digest in zip(frames, hashes):
+            fp = store.dir / rel
+            if not fp.is_file():
+                issues.append({"kind": "missing_frame", "event_id": eid, "frame": rel})
+                continue
+            if digest and _sha256(fp) != digest:
+                issues.append({"kind": "frame_sha256", "event_id": eid, "frame": rel})
+            if eid and fp.suffix.lower() == ".png":
+                if read_text(fp.read_bytes(), "event_id") != eid:
+                    issues.append({"kind": "frame_self_desc", "event_id": eid, "frame": rel})
 
         # Alignment self-consistency
         if rec.get("t_trig_rel_us") is not None:

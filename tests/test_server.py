@@ -61,6 +61,17 @@ def test_set_trigger_writes_and_reads_back(tmp_path):
     assert out["state"]["sweep"] == "SINGle"
 
 
+def test_set_trigger_updates_config_for_serial_prearm(tmp_path):
+    """SerialSyncService pre-arms from config.trigger, so the GUI edit must
+    land there as well (otherwise freeze mode keeps the stale trigger)."""
+    service = _service(tmp_path)
+    service.set_trigger({"source": "CHANnel3", "slope": "NEGative", "level": -1.5})
+    assert service.config.trigger.source == "CHANnel3"
+    assert service.config.trigger.slope == "NEGative"
+    assert service.config.trigger.level == -1.5
+    assert service.config.trigger is service.trigger_cfg
+
+
 def test_fire_trigger_uses_tforce(tmp_path):
     scope = FakeScope()
     service = _service(tmp_path, scope)

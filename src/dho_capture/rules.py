@@ -36,23 +36,46 @@ _OPS = {
 }
 
 
+def is_case_sensitive(rule: SerialRule) -> bool:
+    """Resolve the case flag, allowing ``params.case_sensitive`` as an alias.
+
+    The Web UI sends a top-level ``case_sensitive``; TOML rules may instead put
+    it inside ``[serial.rules.params]``.  Explicit ``False`` wins.
+    """
+    top = getattr(rule, "case_sensitive", True)
+    nested = (rule.params or {}).get("case_sensitive")
+    if nested is not None:
+        return bool(nested)
+    return bool(top)
+
+
 class RuleEngine:
     """Evaluate serial rules in declaration order with per-rule cooldown."""
+
+    @staticmethod
+    def compile_patterns(rules: list[SerialRule]) -> list[re.Pattern[str] | None]:
+        """Compile regex/threshold patterns once, honouring the case flag.
+
+        Public so runtime rule edits (Web UI) rebuild exactly the same way.
+        """
+        out: list[re.Pattern[str] | None] = []
+        for rule in rules:
+            if rule.match in ("regex", "threshold"):
+                flags = 0 if is_case_sensitive(rule) else re.IGNORECASE
+                try:
+                    out.append(re.compile(rule.pattern, flags))
+                except re.error:
+                    out.append(None)
+            else:
+                out.append(None)
+        return out
 
     def __init__(self, rules: list[SerialRule], clock: Clock | None = None,
                  now: Callable[[], int] | None = None):
         self.rules = list(rules)
         self.clock = clock or Clock()
         self._now = now or mono_ns
-        self._compiled: list[re.Pattern[str] | None] = []
-        for rule in self.rules:
-            if rule.match in ("regex", "threshold"):
-                try:
-                    self._compiled.append(re.compile(rule.pattern))
-                except re.error:
-                    self._compiled.append(None)
-            else:
-                self._compiled.append(None)
+        self._compiled = self.compile_patterns(self.rules)
         self._last_hit_ns: dict[str, int] = {}
 
     def evaluate(self, text: str, *, at_ns: int | None = None) -> list[RuleHit]:
@@ -67,14 +90,17 @@ class RuleEngine:
                 continue
             groups: tuple[str, ...] = ()
             matched = False
+            cs = is_case_sensitive(rule)
+            fold = (lambda s: s) if cs else (lambda s: s.lower())
+            text_cmp, pat_cmp = fold(text), fold(rule.pattern)
             if rule.match == "contains":
-                matched = any(k and k in text for k in rule.pattern.split("|"))
+                matched = any(k and k in text_cmp for k in pat_cmp.split("|"))
             elif rule.match == "equals":
-                matched = text == rule.pattern
+                matched = text_cmp == pat_cmp
             elif rule.match == "startswith":
-                matched = text.startswith(rule.pattern)
+                matched = text_cmp.startswith(pat_cmp)
             elif rule.match == "regex" and compiled is not None:
-                m = compiled.search(text)
+                m = compiled.search(text)  # IGNORECASE baked into the compiled pattern
                 matched = m is not None
                 if m is not None:
                     groups = tuple(m.groups())

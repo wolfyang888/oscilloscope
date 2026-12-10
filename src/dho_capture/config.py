@@ -93,6 +93,18 @@ class SerialSyncConfig:
     queue_max: int = 50000
     hit_queue_max: int = 2000
     freeze_before_capture: bool = True
+    #: "freeze" = pre-configure the trigger at session start, keep the scope
+    #: running, and issue :STOP the instant a rule hits (waveform memory then
+    #: still contains the log event).  "rearm" = legacy behaviour: configure
+    #: the trigger and arm :SINGle *after* the hit (captures a later event).
+    capture_mode: str = "freeze"
+    prearm: bool = True                 # apply trigger + :RUN at session start
+    #: After a freeze capture is fully written and hashed, put the scope back
+    #: into RUN so the *next* hit sees a fresh memory instead of the previous
+    #: frozen screen (without this, consecutive hits file duplicate evidence).
+    resume_after_capture: bool = True
+    record_frames: int = 5             # frames for the record_screen action
+    record_interval_ms: int = 200
     png_metadata: bool = True
     max_line_bytes: int = 4096
     reconnect_ms: int = 1000

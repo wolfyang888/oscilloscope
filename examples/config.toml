@@ -84,6 +84,13 @@ session_root = "captures/sessions"
 queue_max = 50000
 hit_queue_max = 2000
 freeze_before_capture = true
+# freeze = 启动时预置触发并连续采集，命中即 :STOP 冻结（推荐，波形含日志那一刻）
+# rearm  = 命中后才武装单次触发，抓的是日志之后的另一个事件（旧行为）
+capture_mode = "freeze"
+prearm = true                 # freeze 模式下启动时发 :TRIGger:* + :RUN
+resume_after_capture = true   # 证据落盘后再 :RUN，连续命中才不会重复上一张冻结画面
+record_frames = 5             # record_screen 动作连续抓几帧
+record_interval_ms = 200
 png_metadata = true
 poll_interval_ms = 5
 waveform_channels = ["CHANnel1"]
@@ -104,6 +111,7 @@ pattern = "ERROR|FAULT"
 action = "capture"
 enabled = true
 cooldown_ms = 2000
+case_sensitive = false        # false = 忽略大小写（Web 界面「忽略大小写」勾选框）
 
 [[serial.rules]]
 name = "test_done"

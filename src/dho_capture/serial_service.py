@@ -97,33 +97,37 @@ class SerialSyncService:
                 pattern=str(entry["pattern"]), action=str(entry["action"]),
                 enabled=bool(entry.get("enabled", True)),
                 cooldown_ms=int(entry.get("cooldown_ms", 2000)),
+                case_sensitive=bool(entry.get("case_sensitive", True)),
                 params=dict(entry.get("params") or {}),
             ))
         with self.lock:
             self._rules = [dict(r) for r in rules]
             if self.rule_engine is not None:
                 self.rule_engine.rules = parsed
-                # Recompile regexes after a runtime rule change.
-                import re
-                self.rule_engine._compiled = [
-                    re.compile(r.pattern) if r.match in ("regex", "threshold") else None
-                    for r in parsed
-                ]
+                # Recompile regexes after a runtime rule change, honouring
+                # the case flag (RuleEngine owns the canonical logic).
+                self.rule_engine._compiled = RuleEngine.compile_patterns(parsed)
                 self.rule_engine.reset_cooldowns()
             else:
                 self.rule_engine = RuleEngine(parsed, self.clock)
         return {"ok": True, "count": len(parsed), "rules": self._rules}
 
     def test_rule(self, pattern: str, match: str, sample: str,
-                  params: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Dry-run one rule against a sample line without capturing."""
+                  params: dict[str, Any] | None = None,
+                  case_sensitive: bool = True) -> dict[str, Any]:
+        """Dry-run one rule against a sample line without capturing.
+
+        Used by the Web UI "测试匹配" button so a rule can be verified without
+        a scope, without a serial cable and without the command line.
+        """
         from .models import SerialRule
 
         rule = SerialRule("test", match, pattern, "capture", cooldown_ms=0,
-                          params=params or {})
+                          case_sensitive=case_sensitive, params=params or {})
         engine = RuleEngine([rule], self.clock)
         hits = engine.evaluate(sample)
         return {"ok": True, "matched": bool(hits),
+                "case_sensitive": case_sensitive,
                 "groups": list(hits[0].groups) if hits else []}
 
     # ----- lifecycle --------------------------------------------------
@@ -135,14 +139,24 @@ class SerialSyncService:
             cfg = self.config
             serial_cfg = cfg.serial
             sync = serial_cfg.sync
+            import copy
+
             sid = str(payload.get("session") or f"session_{time.strftime('%Y%m%d_%H%M%S')}")
             # Allow UI to override the serial port / baud without editing TOML.
             port = str(payload.get("port") or serial_cfg.port)
             baud = int(payload.get("baudrate") or serial_cfg.baudrate)
             if payload.get("port") or payload.get("baudrate"):
-                import copy
                 serial_cfg = copy.copy(serial_cfg)
                 serial_cfg.port, serial_cfg.baudrate = port, baud
+            # Allow UI to override the capture mode.  Copy so the live Config
+            # object is never mutated by a Web request.
+            mode = str(payload.get("capture_mode") or sync.capture_mode)
+            if mode not in ("freeze", "rearm"):
+                mode = "freeze"
+            sync = copy.copy(sync)
+            sync.capture_mode = mode
+            if "resume_after_capture" in payload:
+                sync.resume_after_capture = bool(payload["resume_after_capture"])
 
             self.store = SessionStore(sync.session_root, sid, self.clock)
             self.store.write_session_json({
@@ -152,12 +166,16 @@ class SerialSyncService:
                 "config": {
                     "waveform_channels": sync.waveform_channels,
                     "align_bus": sync.align_bus,
+                    "capture_mode": sync.capture_mode,
+                    "prearm": sync.prearm,
+                    "resume_after_capture": sync.resume_after_capture,
                 },
             })
             # Genesis record of the evidence chain.
             self.store.append({
                 "type": "session_start", "sid": sid,
                 "serial": {"port": port, "baudrate": baud},
+                "capture_mode": sync.capture_mode,
             })
             self._raw_q = queue.Queue(maxsize=sync.queue_max)
             self._hit_q = queue.Queue(maxsize=sync.hit_queue_max)
@@ -166,7 +184,8 @@ class SerialSyncService:
             rules = [r for r in self._rules] if self._rules else [
                 {"name": r.name, "match": r.match, "pattern": r.pattern,
                  "action": r.action, "enabled": r.enabled,
-                 "cooldown_ms": r.cooldown_ms, "params": r.params}
+                 "cooldown_ms": r.cooldown_ms,
+                 "case_sensitive": r.case_sensitive, "params": r.params}
                 for r in serial_cfg.rules
             ]
             if not rules:
@@ -175,7 +194,9 @@ class SerialSyncService:
             parsed = [SerialRule(
                 name=r["name"], match=r["match"], pattern=r["pattern"],
                 action=r["action"], enabled=r.get("enabled", True),
-                cooldown_ms=r.get("cooldown_ms", 2000), params=r.get("params") or {},
+                cooldown_ms=r.get("cooldown_ms", 2000),
+                case_sensitive=bool(r.get("case_sensitive", True)),
+                params=r.get("params") or {},
             ) for r in rules]
             self.rule_engine = RuleEngine(parsed, self.clock)
 
@@ -189,6 +210,19 @@ class SerialSyncService:
                 self._transport = None
                 self._session_owner = False
                 self.state.last_error = f"scope unavailable: {type(exc).__name__}: {exc}"
+
+            # freeze mode: configure the trigger ONCE here and let the scope
+            # acquire continuously.  Doing this *after* a rule hit is already
+            # too late -- the log event has passed and the next trigger is a
+            # different event.  :STOP on hit then preserves the pre-trigger
+            # buffer that still contains the log moment.
+            prearm_error = ""
+            if (self._transport is not None and sync.capture_mode == "freeze"
+                    and sync.prearm):
+                try:
+                    self._apply_trigger_and_run()
+                except Exception as exc:  # noqa: BLE001
+                    prearm_error = f"prearm failed: {type(exc).__name__}: {exc}"
 
             self.worker = CaptureWorker(self._build_deps(sync))
 
@@ -208,11 +242,15 @@ class SerialSyncService:
                 running=True, session=sid,
                 started_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             )
+            if prearm_error:
+                self.state.last_error = prearm_error
             self.reader.start()
             self._parse_thread.start()
             self._capture_thread.start()
             return {"ok": True, "session": sid, "rules": len(parsed),
-                    "scope": self._transport is not None}
+                    "scope": self._transport is not None,
+                    "capture_mode": sync.capture_mode,
+                    "prearm_error": prearm_error}
 
     def stop(self) -> dict[str, Any]:
         with self.lock:
@@ -242,6 +280,30 @@ class SerialSyncService:
             return result
 
     # ----- internals --------------------------------------------------
+    def _apply_trigger_and_run(self) -> list[str]:
+        """Apply the configured trigger and put the scope back into RUN.
+
+        Shared by session pre-arm and post-capture resume.  A ``SINGle`` sweep
+        is coerced to ``AUTO``: in freeze mode the scope must keep refreshing,
+        otherwise the screen would stay stuck on the last trigger and the next
+        hit would again file a stale picture.
+        """
+        from .trigger import TriggerController
+
+        t = self.config.trigger
+        pre = TriggerConfig(
+            type=t.type, mode=t.mode, source=t.source,
+            slope=t.slope, level=t.level,
+            sweep="AUTO" if str(t.sweep).upper().startswith("SING") else t.sweep,
+            poll_interval_ms=t.poll_interval_ms,
+            timeout_ms=t.timeout_ms,
+        )
+        ctrl = TriggerController(self._transport, poll_interval_ms=t.poll_interval_ms)
+        cmds = list(ctrl.apply(pre))
+        ctrl.run()
+        cmds.append(":RUN")
+        return cmds
+
     def _build_deps(self, sync: Any) -> CaptureDeps:
         align_bus = int(sync.align_bus or 0)
         deps = CaptureDeps(
@@ -257,6 +319,9 @@ class SerialSyncService:
             fmt=self.config.capture.format,
             png_metadata=sync.png_metadata,
             freeze_before_capture=sync.freeze_before_capture,
+            capture_mode=sync.capture_mode,
+            record_frames=sync.record_frames,
+            record_interval_ms=sync.record_interval_ms,
             waveform_channels=tuple(sync.waveform_channels),
             waveform_mode=sync.waveform_mode,
             waveform_points=sync.waveform_points,
@@ -283,6 +348,10 @@ class SerialSyncService:
             deps.cross_check = self._cross_check
         deps.acquire_scope = lambda: self._transport is not None
         deps.release_scope = lambda: None
+        effective = ("rearm" if not sync.freeze_before_capture
+                     else (sync.capture_mode or "freeze"))
+        if sync.resume_after_capture and effective == "freeze" and self._transport is not None:
+            deps.resume_scope = self._apply_trigger_and_run
         return deps
 
     def _cross_check(self, ctx: dict[str, Any]) -> str:

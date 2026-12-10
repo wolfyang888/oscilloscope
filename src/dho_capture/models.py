@@ -59,4 +59,7 @@ class SerialRule:
     action: str
     enabled: bool = True
     cooldown_ms: int = 2000
+    #: False = ignore case (Web UI "不区分大小写" checkbox).
+    #: Also accepted inside ``params`` for config-file rules.
+    case_sensitive: bool = True
     params: dict[str, Any] = field(default_factory=dict)

@@ -1,6 +1,9 @@
 # 串口日志 ↔ 示波器 波形数据/图片 匹配与证据链方案
 
 > 2026-12-09 初稿；2026-12-09 二次审核修订（v2）：证据主体从"图片"修正为"波形数据"，新增证据链设计（§4.7）、开源方案对比（§0.5）、离线 UART 复算交叉验证（步骤 16.5），吸收真机实测坑（read_raw 分片、复合命令错位）。
+> 2026-12-10 实现修订（v3）：**修正采集时序**——原设计"命中后才配置触发并 `:SINGle` 武装"是错的，日志事件早已过去，抓到的是之后的另一个触发事件。改为 `freeze` 默认模式：会话启动时预置触发条件并让示波器连续采集，命中第一件事发 `:STOP` 冻结预触发缓冲（§4.4、步骤 15.3、架构图同步更新）；`rearm` 保留为兼容旧行为，GUI 可切换。同时实现三个动作的真实差异与 GUI 大小写选项。
+>
+> 2026-12-10 实现修订（v4）：补 `resume_after_capture`（默认 `true`）——`freeze` 冻结后若永不 `:RUN`，同一会话的第二次命中会停在一份已经冻结的内存上，把上一张画面当成新证据存档。现在改为证据全部落盘并算完哈希后再重新预置触发 + `:RUN`，使连续抓拍每次都拿到新波形；恢复失败不影响已存证据。顺带修正 GUI「应用触发设置」未同步到 `config.trigger`、导致 freeze 预置用旧值的缺陷。
 > 配套 `doc/plan.md`（阶段 11 已规划串口捕获与规则联动，阶段 7 规划波形读取）
 > 本文解决一个问题：**怎么让"某一行串口日志"和"某一次采集的波形数据"对得上，并组成一条事后可复核、可防篡改的证据链。**
 > 前置状态：`trigger.py`（单次触发/触发等待）、`screenshot.py`（`:DISPlay:DATA?`）、`record.py`、`server.py`（全局锁 + 任务）已可用；`config.py` 已有 `[serial]` 段；**串口读取模块与波形读取（plan.md 阶段 7）尚未实现，阶段 16 前必须先补**。
@@ -73,12 +76,13 @@
 
 ```
 错误理解：读取慢 → 读到的是 0.5s 之后的波形 → 和日志错位
-正确理解：先让示波器"冻结"（单次触发完成即 STOP），再读 →
+正确理解：命中瞬间先 :STOP 冻结（见 §4.4 freeze 模式），再慢慢读 →
          波形数据/图片内容 = 冻结那一刻的内存，读多慢都一样
          读取耗时只影响"我什么时候拿到文件"，不影响"文件里是什么"
 ```
 
 所以延迟只污染"归属判断"，不污染"证据内容"。而归属由 A 方案的 event_id 解决。
+但要注意：**命中 → `:STOP` 这段延迟不能让事件滚出预触发缓冲**，因此时基窗口必须够大（≥ 200 ms/div，见 §4.4）；这与"读取慢"是两件事。
 
 ### 2.3 USB-TTL 转换器有 16 ms 的隐形延迟
 
@@ -133,8 +137,10 @@ PC 侧打戳的精度受 OS 调度支配。两个公开事实：
                                                         |
                                                         v
                               CaptureWorker（单线程，独占全局锁）
-                               1. :SINGle 武装 --> 等 TD / STOP
-                               2. 内存已冻结（不再发 :RUN）
+                     启动会话时：预置 :TRIGger:* + :RUN（连续采集）
+                               1. :STOP 立即冻结  ← 命中后第一条命令
+                                  （预触发缓冲里仍保有日志那一刻）
+                               2. 冻结后不再发 :RUN
                                3. :BUS1:DATA?    取解码表，算 t_trig_rel_us
                                4. :WAVeform:...   取波形原始数据（主证据）
                                5. :DISPlay:DATA?  截图（辅助证据）
@@ -225,22 +231,39 @@ hit_q: queue.Queue[HitEvent] = queue.Queue(maxsize=2_000)   # 满了两条路
 
 读线程只做三件事：`read()` → 立刻取 `mono_ns()` → `put_nowait`。**解析和规则匹配放另一个线程。**
 
-### 4.4 顺序：武装 → 等触发 → 冻结 → 取解码表 → 取波形 → 截图
+### 4.4 顺序：启动时预置触发 → 命中即冻结 → 取解码表 → 取波形 → 截图
+
+> **v3 修正（2026-12-10）**：原方案是"命中后 `ctrl.apply(cfg)` → `ctrl.single()` → 等 TD"，这是错的。串口日志到达 PC 时，对应的电气事件早已过去；此刻再去配置触发源/边沿/电平并武装单次触发，抓到的是**之后发生的另一个触发事件**，与那行日志没有任何因果或时间关系。用户在实际使用中指出了这一点。
+
+正确的 `freeze` 模式把"配置触发"提前到**会话启动时**，命中后只做冻结与读取：
 
 ```python
-ctrl.single()                       # 武装单次
-status = ctrl.wait_trigger(timeout_ms)   # 返回 TD 或 STOP 即已采集完成
-# 此刻内存已冻结，后续所有读操作都不会改变波形内容
-bus = query_bus_table(transport, bus_no)  # :BUS<n>:DATA?  ← 先取表
+# —— 会话启动时（SerialSyncService.start，仅一次）——
+ctrl = TriggerController(transport)
+ctrl.apply(TriggerConfig(..., sweep="AUTO"))   # 触发源/边沿/电平
+ctrl.run()                                    # 示波器连续采集，波形内存持续滚动
+
+# —— 规则命中时（CaptureWorker._capture，第一件事就是冻结）——
+ctrl.stop()                             # :STOP —— 唯一需要抢时间的命令
+# 冻结后内存不再变化，预触发缓冲里仍保有日志发出那一刻的波形
+bus = query_bus_table(transport, bus_no) # :BUS<n>:DATA?  ← 先取表
 wave = read_waveform(transport, channels) # :WAVeform:DATA? ← 再取主证据
-png = capture_image(transport, "PNG")     # 最后截图（辅助证据）
+png = capture_image(transport, "PNG")    # 最后截图（辅助证据）
 ```
+
+**为什么必须这样**：冻结前的所有延迟（串口 16 ms latency timer、Windows 调度抖动、Python 队列）都在"日志到达 PC"之后，但波形内存是**连续滚动**的，只要时基窗口覆盖这段延迟，日志那一刻的采样点就还在预触发缓冲里。而 `rearm` 模式（命中后才 `:SINGle`）把整段延迟暴露在"武装之前"，波形必然错过事件。
+
+**时基窗口要求**：`命中 → :STOP` 的端到端延迟约 0.1~0.5 s（见 §2.6），因此水平时基必须大于该值，建议 **≥ 200 ms/div**（10 div 屏 ≈ 2 s 窗口）。时基太小会导致事件滚出缓冲，此时应增大时基或降低主机侧延迟。
+
+配置：`[serial.sync] capture_mode = "freeze"`（默认）、`prearm = true`、`resume_after_capture = true`（证据落盘后自动 `:RUN`，连续抓拍必需）。`rearm` 仅在需要"抓日志之后的下一个硬件触发事件"这种特殊场景使用，GUI 的「采集模式」下拉可切换；Web 请求也可带 `capture_mode` / `resume_after_capture` 覆盖，不改动 TOML。
+
+**窗口长度**：由屏幕格数决定，不是软件参数——`时基 × 10 div`，触发点默认居中（`TRIGger:POSition = 0`）即**触发前 5 格 / 后 5 格**；200 ms/div ⇒ 总 2 s、前后各 1 s。后触发侧实际只填到 `:STOP` 到达为止，故仍需 `5 × 时基 >` 冻结延迟。`rearm` 的 `:SINGle` 会采满整屏，前后两半都完整，但语义是"日志之后的新触发"。
 
 注意：
 
-1. 单次触发完成后示波器自动进入 STOP，**不要再发 `:RUN`**，否则波形/图像会在读取期间被刷新。
+1. 冻结（`:STOP`）后**在证据读完之前不要发 `:RUN`**，否则波形/图像会在读取期间被刷新。证据全部落盘并算完哈希后，若 `resume_after_capture = true`（默认），服务重新预置触发并 `:RUN`，让下一次命中看到新波形。没有这一步，同会话的第二次命中会把上一张冻结画面当成新证据存档（错误证据，比漏抓更糟）。`rearm` 模式则重新 `:SINGle`。
 2. `:BUS<n>:DATA?` 与波形读取必须在截图**之前**——先取证据，再取"漂亮图"；截图失败时不应丢掉已到手的数据。
-3. 若 `:RECord:WRECord:ENABle` 为 ON，`:SINGle` 无效（手册阶段 6 已验证），采集前必须关录制。
+3. 若 `:RECord:WRECord:ENABle` 为 ON，触发/扫描行为异常（手册阶段 6 已验证 `:SINGle` 无效），采集前必须关录制。
 4. **禁止复合命令**（真机实测 2026-12-09：`:RUN;:STOP` 返回 `-100,"Command err"`，且超时会让后续 `:SYSTem:ERRor?` 应答整体错位一格）。所有 SCPI 一条一条发，绝不使用 `;` 拼接。
 5. **波形读取必须循环累积**（真机实测 2026-12-09：pyvisa `read_raw()` 单次最多 20480 字节；1M 点 WORD 模式约 2 MB，需 ~100 次循环读满）。块头解析失败时退化为"按声明长度收满"，收不满时报错而不是存半截。截图侧同类坑已用"搜 PNG 魔数 + 收到 IEND"解决（`tools/capture_pyvisa.py` 的 `read_full_block()`），波形侧逻辑等价，建议直接抽公共函数复用。
 6. pyvisa 路径下超时后**重开会话即恢复**，不需要断电（真机已验证）；断电只对自研 WinUSB 通道的假死有效。超时重试策略：重开一次，再失败则事件记 `error` 放弃。
@@ -340,9 +363,9 @@ self.last_digest = record["digest"]
 | `read()` 返回 → 打戳 | < 50 µs | 可忽略 | 读线程只打戳不解析 |
 | 规则匹配 | < 100 µs | 可忽略 | regex 预编译 |
 | 入队 | ~0 | 0 | 有界队列 + 背压 |
-| SCPI 写 `:SINGle` | 1–5 ms | ±2 ms | — |
-| 等待触发（轮询 `:TRIGger:STATus?`） | poll_interval/2 = **25 ms** | **最大误差源** | 降到 5 ms，或改用 B 方案绕开 |
-| 触发 → 内存冻结 | 0 | 0（硬件保证） | 单次扫描 |
+| SCPI 写 `:STOP`（命中 → 冻结） | 1–5 ms | ±2 ms | **唯一需要抢时间的命令**（§4.4 freeze） |
+| 等待触发（轮询 `:TRIGger:STATus?`） | — | — | freeze 模式下**不存在**：触发条件在会话启动时已预置且连续采集；仅 `rearm` 模式有此项（25 ms 抖动，最大误差源） |
+| 冻结 → 内存停止刷新 | 0 | 0（硬件保证） | `:STOP` 即冻结 |
 | `:BUS<n>:DATA?` | 20–80 ms | 0（内容是历史数据） | — |
 | `:WAVeform:DATA?`（1M 点 WORD，2 MB） | **0.5–3 s**（受 20480 B/片限制，约 100 次循环读） | **0（不污染内容）** | 分片累积 + 声明长度校验 |
 | `:DISPlay:DATA?` | **400–600 ms** | **0（不污染内容）** | — |
@@ -414,7 +437,10 @@ reconnect_ms = 1000
 session_root = "captures/sessions"
 queue_max = 50000
 hit_queue_max = 2000
-freeze_before_capture = true      # 单次完成后不发 :RUN
+freeze_before_capture = true      # false 是 rearm 的旧别名
+capture_mode = "freeze"           # freeze | rearm
+prearm = true                     # 会话启动时预置触发 + :RUN
+resume_after_capture = true       # 证据落盘后重新预置 + :RUN（连续抓拍必需）
 png_metadata = true
 ```
 
@@ -491,7 +517,7 @@ def make_event_id(clock: Clock, seq: int) -> str:
 
 #### 步骤 15.3：`CaptureWorker`
 
-单线程消费 `hit_q`，串行化所有设备操作：
+单线程消费 `hit_q`，串行化所有设备操作（实际实现见 `src/dho_capture/capture_worker.py`）：
 
 ```python
 def handle(self, ev: HitEvent) -> None:
@@ -500,32 +526,44 @@ def handle(self, ev: HitEvent) -> None:
             ev.error = "scope_busy"          # 不排队，见 4.6
             self._append(ev); return
         try:
-            cfg = self._trigger_cfg_for(ev)   # 规则 params 可覆盖 source/slope/level
-            ctrl = TriggerController(self.transport)
-            ctrl.apply(cfg)                   # 注意：apply 内部逐条 write，无复合命令
-            ev.trigger_status = ctrl.arm_and_wait(timeout_ms=cfg.timeout_ms)
-            ev.scope = self._scope_snapshot() # SRATe/MDEPth/SCALe/TRIGger:POSition?/前导码
-            if self.align_bus is not None:    # 方案 B
-                table = query_bus_table(self.transport, self.align_bus)
-                ev.t_trig_rel_us, ev.align_method, ev.align_error_us = \
-                    locate_in_table(self.recent_lines(), table)
-                self._save_bus_table(ev, table)          # 证据 E4
-            wave = read_waveform(self.transport, cfg.waveform_channels)
-            self._save_waveform(ev, wave)                # 证据 E3（分片累积见 4.4）
-            png = capture_image(self.transport, fmt)      # 证据 E5
-            if self.png_metadata:
-                png = inject_text(png, "event_id", ev.event_id)
-                png = inject_text(png, "line_no", str(ev.line.seq))
-                png = inject_text(png, "waveform_sha256", ev.waveform_sha256)
-            path = self.images_dir / f"{ev.event_id}.png"
-            path.write_bytes(png)
-            ev.image = path.name
-            ev.image_sha256 = hashlib.sha256(png).hexdigest()
+            self._capture(ev)
         except Exception as exc:
             ev.error = f"{type(exc).__name__}: {exc}"     # 超时重开会话一次，见 4.4-6
         finally:
             self.service.release_scope()
         self._append(ev)        # 追加 events.jsonl：填 prev_hash/digest 后写（§4.7）
+
+def _capture(self, ev):
+    action = ev.hit.action or "trigger_capture"
+    mode = "freeze" if cfg.freeze_before_capture else "rearm"   # 见 4.4
+    if mode == "freeze":
+        # 触发条件已在会话启动时预置，示波器正连续采集。
+        ctrl.stop()                        # :STOP —— 命中后第一条命令
+        ev.trigger_status = "STOP"
+    else:                                  # 兼容旧行为：抓之后的另一个事件
+        cfg = self._trigger_cfg_for(ev)
+        ev.commands.extend(ctrl.apply(cfg)) # apply 逐条 write，无复合命令
+        ev.trigger_status = ctrl.arm_and_wait(timeout_ms=cfg.timeout_ms)
+    ev.scope = self._scope_snapshot()      # SRATe/MDEPth/SCALe/TRIGger:POSition?/前导码
+
+    # 三个动作的真实差异（v3 实现，不再走同一条流水线）
+    if action == "trigger_capture":        # 完整证据
+        if self.align_bus is not None:     # 方案 B
+            table = query_bus_table(self.transport, self.align_bus)
+            ev.t_trig_rel_us, ev.align_method, ev.align_error_us = \
+                locate_in_table(self.recent_lines(), table)
+            self._save_bus_table(ev, table)                 # 证据 E4
+        self._capture_waveform(ev)                          # 证据 E3（分片累积见 4.4）
+        ev.cross_check = cross_check_three_way(...)          # 步骤 16.5
+        self._capture_image(ev)                             # 证据 E5
+    elif action == "capture":              # 轻量：冻结 + 仅截图，不读波形/BUS
+        self._capture_image(ev)
+    elif action == "record_screen":        # 冻结后连抓 N 帧，逐帧自描述 + sha256
+        self._record_frames(ev)            # ev.frames / ev.frame_sha256s
+
+    # 证据已全部落盘并算完哈希，此时才允许刷新内存（见 4.4 注意 1）
+    if mode == "freeze" and cfg.resume_after_capture:
+        ev.commands.extend(resume_scope())  # 重新预置触发 + :RUN
 ```
 
 `_scope_snapshot()` 读取：`:ACQuire:SRATe?`、`:ACQuire:MDEPth?`、`:TIMebase:MAIN:SCALe?`、`:TRIGger:POSition?`、`:TRIGger:STATus?`、以及 `:WAVeform:PREamble?`（`XORigin/XINCrement/XREFerence/YORigin/YINCrement/YREFerence`）。**前导码必须随波形存档**：没有它，波形就只是一列整数，无法换算时间/电压；有了它，任何第三方都能独立重算时间轴——这是"证据可复核"的前提。
@@ -534,7 +572,7 @@ def handle(self, ev: HitEvent) -> None:
 
 ```csv
 # event_id=EVT-20261209T104112-0007-a3f1  srate=1.0e7  xorigin=-1.0e-3  xincrement=1.0e-7
-# channels=CHANnel1,CHANnel2  trigger_status=TD
+# channels=CHANnel1,CHANnel2  trigger_status=STOP
 t_s,CH1_V,CH2_V
 -1.000000e-03,-1.08,3.30
 -9.999900e-04,-1.08,3.30
@@ -552,7 +590,10 @@ t_s,CH1_V,CH2_V
 - 连续注入 100 次命中，`event_id` 无重复，`seq` 严格递增，`digest` 链首尾相接（每条 `prev_hash` == 上一条 `digest`）。
 - 冷却期内重复命中不产生新事件（`cooldown_ms=2000`，1 s 内命中 5 次只出 1 个事件）。
 - 录屏进行中触发命中 → `events.jsonl` 出现 `error="scope_busy"`，不产生损坏文件。
-- 单测：假 transport 记录命令序列，断言顺序为 `:TRIGger:...` → `:SINGle` → （`:BUS:DATA?`）→ `:WAVeform:...` → `:DISPlay:DATA?`，且全程无 `:RUN`、无 `;` 复合命令。
+- 单测（`freeze` 模式）：假 transport 记录命令序列，断言命中后**第一条**是 `:STOP`，其后为 （`:BUS:DATA?`）→ `:WAVeform:...` → `:DISPlay:DATA?`，命中路径上无 `:SINGle`、无 `;` 复合命令；`:RUN` 只出现在两处——会话启动的预置阶段，以及**证据落盘并算完哈希之后**的恢复（`resume_after_capture`）。恢复失败的单元测试断言事件仍完整入链（`scope.resumed=false`、`error` 为空）。
+- 单测（`rearm` 模式）：断言顺序为 `:TRIGger:...` → `:SINGle` → 读取序列，且全程无 `:RUN`，也不触发恢复钩子。
+- 单测：三个动作产物不同——`trigger_capture` 同时有 `waveforms/*.csv` + `images/*.png` + `bus/*.json`；`capture` 只有图片（无波形/BUS）；`record_screen` 有 N 帧 `*_f000.png…` 且 `frames`/`frame_sha256s` 长度一致。
+- 单测：规则 `case_sensitive=false` 时，小写 `pattern` 能命中大写日志行（GUI 勾选框、`set_rules`、`test_rule` 三处透传一致）。
 - 单测：假 transport 把波形应答切成 20480 字节分片，`read_waveform` 能收满并校验长度。
 
 ---
@@ -952,7 +993,7 @@ dho-capture serial-sync verify --session S1                   # 证据链校验
  "waveform":"waveforms/EVT-20261209T104112-0007-a3f1.csv",
  "waveform_sha256":"7d0e...","waveform_points":1000000,
  "image":"images/EVT-20261209T104112-0007-a3f1.png","image_sha256":"9f2c...",
- "trigger_status":"TD",
+ "trigger_status":"STOP","capture_mode":"freeze",
  "t_trig_rel_us":-1180.0,"align_method":"bus","align_error_us":0.1,
  "cross_check":"ok",
  "scope":{"srate":10000000.0,"mdepth":"1M","timebase_s_div":2e-4,"trig_pos":0.0,
@@ -1011,7 +1052,7 @@ dho-capture serial-sync verify --session S1                   # 证据链校验
 用假 transport（`examples/mock_scope.py` 已在），把波形/截图函数替换成 `time.sleep(2)`，断言：
 
 - 采集阻塞 2 s 期间，串口读线程不受影响（注入 6000 字节，`dropped == 0`）。
-- 命令顺序：`:SINGle` 之后**没有** `:RUN`；所有写命令中**没有 `;`**。
+- 命令顺序（freeze）：命中后**第一条**是 `:STOP`，命中路径上**没有** `:SINGle`；所有写命令中**没有 `;`**。`:RUN` 只允许出现在会话启动预置阶段与证据落盘后的恢复阶段（`resume_after_capture`）。
 - 20 次连续命中，`events.jsonl` 的 `mono_ns` 严格递增，链不断。
 - 1 kHz 连续命中下，单位时间产生的 `scope_busy` 事件数 ≈ 采集周期倒数（验证限流符合预期）。
 
