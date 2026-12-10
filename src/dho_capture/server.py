@@ -757,16 +757,6 @@ CONSOLE_HTML = """<!doctype html>
  canvas{width:100%;height:380px;background:#0d1117;border:1px solid #30363d;border-radius:6px;display:block;touch-action:none}
  .readout{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#7ee787;background:#0d1117;padding:7px 9px;border-radius:5px;margin-top:8px}
  .hint{font-size:11px;color:#8b949e;margin-top:6px}
- .snaps{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px}
- .snaps button{width:auto;margin:0;font-size:11px;padding:4px 7px}
- .snapGroup{border:1px solid #30363d;border-radius:6px;padding:6px 8px;margin-bottom:6px;width:100%}
- .snapGroup>.gt{font-size:11px;color:#8b949e;margin-bottom:5px;display:flex;align-items:center;gap:8px}
- .snapGroup>.gt button{width:auto;margin:0;font-size:11px;padding:2px 8px}
- .snapChips{display:flex;flex-wrap:wrap;gap:6px}
- .snapChip{display:inline-flex;align-items:center;gap:4px;border:1px solid #30363d;border-radius:5px;padding:3px 6px;font-size:11px;cursor:pointer}
- .snapChip:hover{border-color:#58a6ff}
- .snapChip input{width:auto;margin:0}
- .snapChip.sel{border-color:#1f6feb;background:#12294a}
  .chbox{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:12px}
  .chbox label{margin:0;white-space:nowrap;color:#e6edf3}
  .chbox input{width:auto}
@@ -831,8 +821,7 @@ CONSOLE_HTML = """<!doctype html>
      <button onclick="waveZoomFactor(0.6)">放大</button><button onclick="waveZoomFactor(1.6)">缩小</button>
      <button onclick="waveReset()">复位</button>
     </div>
-    <div class="row"><button id="overlaySel" onclick="overlaySelected()">叠加显示选中</button><button onclick="clearSnapSel()">清空选择</button><span class="hint">点快照名=叠加同一批全部通道；勾选多个文件=手动叠加</span></div>
-    <div class="snaps" id="snapList"></div>
+    <div class="row"><label>历史会话（叠加显示该会话全部通道）</label><select id="sessionSel"><option value="">— 加载中 —</option></select><button onclick="loadSession()">读取会话</button><button onclick="refreshSnaps()">刷新列表</button></div>
     <pre id="wvMsg"></pre>
    </div>
   </div>
@@ -1071,21 +1060,18 @@ async function saveCursorSample(){
  for(const item of items)results.push(await post('/api/v1/waveform/sample',item));
  out('wvMsg',results);
 }
-let snapSel=new Set(),SNAPS=[];
+let SNAPS=[],SESSIONS=[];
 function snapKey(s){return s.group||(s.file.match(/^wave_\\d{8}_\\d{6}/)||[s.file])[0];}
-function markSnapSel(){
- document.querySelectorAll('.snapChip').forEach(el=>{
-  const on=snapSel.has(el.dataset.file);
-  el.classList.toggle('sel',on);
-  const cb=el.querySelector('input');if(cb)cb.checked=on;
- });
- const btn=document.getElementById('overlaySel');
- if(btn)btn.textContent='叠加显示选中'+(snapSel.size?' ('+snapSel.size+')':'');
+// Session label: newest saved_at first; show channel list so users can tell batches apart.
+function sessionLabel(items){
+ const stamp=(items[0].saved_at||items[0].file||'').replace('T',' ').replace(/[+-]\\d{4}$/,'');
+ const chans=[...new Set(items.map(s=>s.channel.replace('CHANnel','CH')))].join('/');
+ return stamp+' · '+items.length+' 通道 ('+chans+')';
 }
 // Load one or more saved snapshots and overlay them as separate coloured series.
 async function loadWaveFiles(files){
  files=[...new Set(files||[])];
- if(!files.length){out('wvMsg','请先勾选波形文件');return;}
+ if(!files.length){out('wvMsg','该会话没有波形文件');return;}
  out('wvMsg','加载 '+files.length+' 个波形…');
  const series=[],failed=[];
  for(const f of files){
@@ -1099,41 +1085,43 @@ async function loadWaveFiles(files){
  // Keep all series index-aligned when files were captured with different depths.
  const minPts=Math.min(...series.map(s=>s.points));
  series.forEach(s=>{if(s.points>minPts){s.times=s.times.slice(0,minPts);s.voltages=s.voltages.slice(0,minPts);s.points=minPts;}});
- setWave({ok:true,multi:series.length>1,series,channels:series.map(s=>s.channel),
-          points:minPts,mode:series[0].mode||'NORMal',source:'snapshot'});
- snapSel=new Set(files);markSnapSel();
+ // setWave reads top-level times/voltages for the cursor and axis labels,
+ // so surface the first series there even for a single-channel session.
+ const first=series[0];
+ setWave({ok:true,multi:series.length>1,series,channel:first.channel,
+          channels:series.map(s=>s.channel),
+          times:first.times,voltages:first.voltages,preamble:first.preamble,
+          points:minPts,mode:first.mode||'NORMal',source:'snapshot'});
  out('wvMsg',{loaded:files,channels:series.map(s=>s.channel),points:minPts});
 }
-async function overlaySelected(){await loadWaveFiles([...snapSel]);}
-function clearSnapSel(){snapSel.clear();markSnapSel();out('wvMsg','已清空选择');}
+// Selecting a session in the dropdown overlays every channel captured in it.
+function loadSession(){
+ const sel=document.getElementById('sessionSel');
+ const sess=SESSIONS[Number(sel.value)];
+ if(!sess){out('wvMsg','没有可加载的会话');return;}
+ loadWaveFiles(sess.files);
+}
+// Populate the dropdown, newest session first. Selecting the latest entry is
+// visual only — data is loaded when the user presses "读取会话".
 async function refreshSnaps(){
- const box=document.getElementById('snapList');
+ const sel=document.getElementById('sessionSel');
  try{const d=await j('/api/v1/waveform/snapshots');
   SNAPS=d.snapshots||[];
   const groups=new Map();
-  SNAPS.slice(-12).reverse().forEach(s=>{
+  SNAPS.forEach(s=>{
    const k=snapKey(s);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(s);});
-  box.innerHTML='';
-  for(const [k,items] of groups){
-   const g=document.createElement('div');g.className='snapGroup';
-   const head=document.createElement('div');head.className='gt';
-   const label=document.createElement('span');
-   label.textContent=k.replace(/^wave_/,'')+' · '+items.length+' 通道';
-   const ob=document.createElement('button');ob.textContent='叠加本组';
-   ob.onclick=()=>loadWaveFiles(items.map(s=>s.file));
-   head.appendChild(label);head.appendChild(ob);g.appendChild(head);
-   const chips=document.createElement('div');chips.className='snapChips';
-   items.forEach(s=>{
-    const chip=document.createElement('label');chip.className='snapChip';chip.dataset.file=s.file;
-    const cb=document.createElement('input');cb.type='checkbox';cb.checked=snapSel.has(s.file);
-    cb.onchange=()=>{if(cb.checked)snapSel.add(s.file);else snapSel.delete(s.file);markSnapSel();};
-    const nm=document.createElement('span');nm.textContent=s.channel.replace('CHANnel','CH')+' ('+s.points+')';
-    nm.title=s.file;nm.onclick=e=>{e.preventDefault();loadWaveFiles([s.file]);};
-    chip.appendChild(cb);chip.appendChild(nm);chips.appendChild(chip);
-   });
-   g.appendChild(chips);box.appendChild(g);
+  SESSIONS=[...groups.entries()].map(([k,items])=>({
+   key:k,files:items.map(s=>s.file),label:sessionLabel(items),
+   ts:items.reduce((mx,s)=>s.saved_at>mx?s.saved_at:mx,'')||k,
+  })).sort((a,b)=>b.ts.localeCompare(a.ts));
+  sel.innerHTML='';
+  if(!SESSIONS.length){
+   const o=document.createElement('option');o.value='';o.textContent='— 暂无会话，请先快照 —';sel.appendChild(o);return;
   }
-  markSnapSel();
+  SESSIONS.forEach((s,i)=>{const o=document.createElement('option');o.value=String(i);o.textContent=s.label;sel.appendChild(o);});
+  // Default-select the newest session, but do NOT load it automatically;
+  // the user decides when to read by pressing "读取会话".
+  sel.selectedIndex=0;
  }catch(e){}
 }
 // ---- 设备连接（USB / LAN）----

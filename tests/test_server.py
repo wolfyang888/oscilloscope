@@ -209,16 +209,29 @@ def test_multichannel_snapshots_share_group_id(tmp_path):
     assert entries[-1]["group"] != entries[0]["group"]
 
 
-def test_console_overlays_snapshots_by_group(tmp_path):
-    """The console must support group overlay and manual multi-select."""
+def test_console_overlays_snapshots_by_session_dropdown(tmp_path):
+    """The console uses a session dropdown that overlays a batch's channels."""
     from dho_capture.server import CONSOLE_HTML
 
-    assert "let snapSel=new Set()" in CONSOLE_HTML
+    assert 'id="sessionSel"' in CONSOLE_HTML
     assert "function snapKey(s)" in CONSOLE_HTML
     assert "function loadWaveFiles(files)" in CONSOLE_HTML
-    assert "async function overlaySelected()" in CONSOLE_HTML
-    assert "ob.onclick=()=>loadWaveFiles(items.map(s=>s.file))" in CONSOLE_HTML
-    assert "function clearSnapSel()" in CONSOLE_HTML
+    assert "function loadSession()" in CONSOLE_HTML
+    assert "SESSIONS[Number(sel.value)]" in CONSOLE_HTML
+    assert "sel.selectedIndex=0" in CONSOLE_HTML
+    assert "loadWaveFiles(sess.files)" in CONSOLE_HTML
+    # Data loads only on an explicit "读取会话" click, not on dropdown change
+    # or on page/tab open. The live "读取当前波形" button is preserved.
+    assert "<button onclick=\"loadSession()\">读取会话</button>" in CONSOLE_HTML
+    assert "sessionSel" not in ''.join(
+        line for line in CONSOLE_HTML.splitlines() if "onchange" in line and "sessionSel" in line
+    )
+    assert "onclick=\"loadWavePreview()\">读取当前波形</button>" in CONSOLE_HTML
+    assert "if(autoLoad" not in CONSOLE_HTML
+    # Old per-channel checkbox list must be gone.
+    assert "overlaySelected" not in CONSOLE_HTML
+    assert "clearSnapSel" not in CONSOLE_HTML
+    assert "snapChip" not in CONSOLE_HTML
 
 
 def test_waveform_preview_multiple_channels(tmp_path):
@@ -309,6 +322,4 @@ def test_console_renders_low_point_snapshots_and_marks_selection():
     # High point count: keep the min/max envelope so spikes survive.
     assert "minSpan=(hi-lo)/h" in CONSOLE_HTML
     assert "if(mx-mn<minSpan)mx=mn+minSpan" in CONSOLE_HTML
-    assert "let snapSel=new Set()" in CONSOLE_HTML
-    assert "el.classList.toggle('sel',on)" in CONSOLE_HTML
     assert "加载波形失败" in CONSOLE_HTML
