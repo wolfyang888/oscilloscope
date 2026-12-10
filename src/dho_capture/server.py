@@ -821,7 +821,7 @@ CONSOLE_HTML = """<!doctype html>
      <button onclick="waveZoomFactor(0.6)">放大</button><button onclick="waveZoomFactor(1.6)">缩小</button>
      <button onclick="waveReset()">复位</button>
     </div>
-    <div class="row"><label>历史会话（叠加显示该会话全部通道）</label><select id="sessionSel"><option value="">— 加载中 —</option></select><button onclick="loadSession()">读取会话</button><button onclick="refreshSnaps()">刷新列表</button></div>
+    <div class="row"><label>历史会话（选中即叠加该会话全部通道；顶部通道框可再筛选）</label><select id="sessionSel" onchange="loadSession()"><option value="">— 加载中 —</option></select><button onclick="refreshSnaps(true)">刷新列表</button></div>
     <pre id="wvMsg"></pre>
    </div>
   </div>
@@ -906,12 +906,20 @@ const COLORS=['#58a6ff','#f0883e','#3fb950','#d2a8ff','#79c0ff','#ff7b72'];
 // 示波器通道标准色：CH1 黄 / CH2 蓝 / CH3 紫 / CH4 青 / MATH 白
 const CHCOLOR={'CHANnel1':'#ffd700','CHANnel2':'#58a6ff','CHANnel3':'#d2a8ff','CHANnel4':'#39d0d8','MATH1':'#e6edf3'};
 function colorOf(ch,si){return CHCOLOR[ch]||COLORS[si%COLORS.length];}
-function selectedChannels(){
- const map=[['ch1','CHANnel1'],['ch2','CHANnel2'],['ch3','CHANnel3'],['ch4','CHANnel4'],['chm1','MATH1']];
- const ch=map.filter(p=>document.getElementById(p[0]).checked).map(p=>p[1]);
- return ch.length?ch:['CHANnel1'];
+const CH_MAP=[['ch1','CHANnel1'],['ch2','CHANnel2'],['ch3','CHANnel3'],['ch4','CHANnel4'],['chm1','MATH1']];
+function checkedChannels(){return CH_MAP.filter(p=>document.getElementById(p[0]).checked).map(p=>p[1]);}
+function selectedChannels(){const ch=checkedChannels();return ch.length?ch:['CHANnel1'];}
+// Return the series to draw. For snapshot sessions the top channel checkboxes
+// act as a display filter; live/external-stop data is shown as captured.
+function seriesList(){
+ if(!WAVE)return [];
+ const all=WAVE.multi&&WAVE.series?WAVE.series:[WAVE];
+ if(WAVE.source!=='snapshot')return all;
+ const sel=checkedChannels();
+ if(!sel.length)return all;           // nothing checked -> show the whole session
+ const filtered=all.filter(s=>sel.includes(s.channel));
+ return filtered.length?filtered:all; // no overlap -> keep previous view
 }
-function seriesList(){return WAVE&&WAVE.multi&&WAVE.series?WAVE.series:[WAVE];}
 function setWave(data){
  let normalized=data;
  if(data.multi&&data.series&&data.series.length){
@@ -1097,13 +1105,20 @@ async function loadWaveFiles(files){
 // Selecting a session in the dropdown overlays every channel captured in it.
 function loadSession(){
  const sel=document.getElementById('sessionSel');
+ sel.dataset.idx=String(sel.selectedIndex);
  const sess=SESSIONS[Number(sel.value)];
  if(!sess){out('wvMsg','没有可加载的会话');return;}
- loadWaveFiles(sess.files);
+ loadWaveFiles(sess.files).then(()=>{
+  // Sync the top channel checkboxes to this session so the whole batch shows
+  // by default; afterwards the checkboxes filter the loaded channels.
+  const chans=new Set((WAVE&&WAVE.channels)||[]);
+  CH_MAP.forEach(p=>{const el=document.getElementById(p[0]);if(el)el.checked=chans.has(p[1]);});
+  drawBoth();
+ });
 }
-// Populate the dropdown, newest session first. Selecting the latest entry is
-// visual only — data is loaded when the user presses "读取会话".
-async function refreshSnaps(){
+// Populate the dropdown, newest session first. Pass loadLatest=true to also
+// read the newest session after populating (used on first load / refresh list).
+async function refreshSnaps(loadLatest){
  const sel=document.getElementById('sessionSel');
  try{const d=await j('/api/v1/waveform/snapshots');
   SNAPS=d.snapshots||[];
@@ -1119,9 +1134,11 @@ async function refreshSnaps(){
    const o=document.createElement('option');o.value='';o.textContent='— 暂无会话，请先快照 —';sel.appendChild(o);return;
   }
   SESSIONS.forEach((s,i)=>{const o=document.createElement('option');o.value=String(i);o.textContent=s.label;sel.appendChild(o);});
-  // Default-select the newest session, but do NOT load it automatically;
-  // the user decides when to read by pressing "读取会话".
-  sel.selectedIndex=0;
+  // Keep the user's current selection if still valid, else default to newest.
+  const prev=Number(sel.dataset.idx);
+  sel.selectedIndex=(Number.isInteger(prev)&&prev>=0&&prev<SESSIONS.length)?prev:0;
+  sel.dataset.idx=String(sel.selectedIndex);
+  if(loadLatest===true)loadSession();
  }catch(e){}
 }
 // ---- 设备连接（USB / LAN）----
@@ -1316,13 +1333,15 @@ j('/api/v1/connections').then(d=>{if(d.active&&d.active.connected){
  out('connOut','已连接: '+d.active.resource+'  ('+d.active.model+')');}}).catch(()=>{});
 j('/api/v1/files').then(f=>out('files',f.files.slice(-12))).catch(()=>{});
 refreshReplaySessions();
-refreshSnaps();
+refreshSnaps(true);
 window.addEventListener('resize',()=>{if(currentTab==='wave'){drawWave();}});
-// 勾选通道后自动重新取数，避免画布停留在旧的通道组合
+// Channel checkboxes: for a loaded session they filter the displayed traces
+// (no device access); for live data they trigger a fresh acquisition.
 let chTimer=null;
 document.querySelectorAll('#ch1,#ch2,#ch3,#ch4,#chm1').forEach(el=>{
  el.addEventListener('change',()=>{
   if(currentTab!=='wave'||!WAVE)return;
+  if(WAVE.source==='snapshot'){drawBoth();return;}
   clearTimeout(chTimer);chTimer=setTimeout(()=>loadWavePreview(),150);
  });
 });

@@ -218,17 +218,21 @@ def test_console_overlays_snapshots_by_session_dropdown(tmp_path):
     assert "function loadWaveFiles(files)" in CONSOLE_HTML
     assert "function loadSession()" in CONSOLE_HTML
     assert "SESSIONS[Number(sel.value)]" in CONSOLE_HTML
-    assert "sel.selectedIndex=0" in CONSOLE_HTML
+    assert "sel.selectedIndex=" in CONSOLE_HTML
     assert "loadWaveFiles(sess.files)" in CONSOLE_HTML
-    # Data loads only on an explicit "读取会话" click, not on dropdown change
-    # or on page/tab open. The live "读取当前波形" button is preserved.
-    assert "<button onclick=\"loadSession()\">读取会话</button>" in CONSOLE_HTML
-    assert "sessionSel" not in ''.join(
-        line for line in CONSOLE_HTML.splitlines() if "onchange" in line and "sessionSel" in line
-    )
+    # Selecting a session loads it automatically (onchange); no separate
+    # "读取会话" button. First page load reads the newest via refreshSnaps(true).
+    assert 'id="sessionSel" onchange="loadSession()"' in CONSOLE_HTML
+    assert "读取会话</button>" not in CONSOLE_HTML
+    assert "refreshSnaps(true);" in CONSOLE_HTML
+    # The live "读取当前波形" button is preserved.
     assert "onclick=\"loadWavePreview()\">读取当前波形</button>" in CONSOLE_HTML
-    assert "if(autoLoad" not in CONSOLE_HTML
-    # Old per-channel checkbox list must be gone.
+    # Top channel checkboxes filter session series (no re-acquisition).
+    assert "function checkedChannels()" in CONSOLE_HTML
+    assert "WAVE.source!=='snapshot'" in CONSOLE_HTML
+    assert "WAVE.source==='snapshot'){drawBoth();return;}" in CONSOLE_HTML
+    assert "CH_MAP.forEach(p=>{const el=document.getElementById(p[0]);if(el)el.checked=chans.has(p[1]);})" in CONSOLE_HTML
+    # Old per-channel snapshot checkbox list must be gone.
     assert "overlaySelected" not in CONSOLE_HTML
     assert "clearSnapSel" not in CONSOLE_HTML
     assert "snapChip" not in CONSOLE_HTML
