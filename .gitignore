@@ -31,8 +31,11 @@ webui/dist/
 .DS_Store
 Thumbs.db
 
-# WorkBuddy internal data
-.workbuddy/
+# WorkBuddy internal data: version-control the session memory only
+.workbuddy/*
+!.workbuddy/memory/
+.workbuddy/memory/*
+!.workbuddy/memory/*.md
 
 # Spreadsheet generation scratch (materials + build scripts)
 .sheet-materials/
