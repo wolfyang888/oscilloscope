@@ -1024,7 +1024,7 @@ class ScopeService:
         path.write_text(json.dumps(entries[-100:], ensure_ascii=False, indent=2), encoding="utf-8")
 
     def _resolve_in(self, root: Path, name: str) -> Path:
-        candidate = (root / unquote(name)).resolve()
+        candidate = (root / name).resolve()
         if not str(candidate).startswith(str(root)) or not candidate.is_file():
             raise DhoCaptureError(f"File not found: {name}")
         return candidate
@@ -1175,12 +1175,54 @@ class ScopeService:
         )
 
     def list_snapshots(self) -> dict[str, Any]:
-        entries = self._read_index()
+        """Snapshots saved from the viewer plus waveforms from recording sessions.
+
+        The two live in different places: direct snapshots are tracked in
+        ``waveforms/waveform_index.json``, while ``record_screen()`` writes CSVs
+        straight into ``captures/session_*/waveforms/``.  Exposing both here lets
+        the waveform page load any frame of a recorded session, using the same
+        ``session_YYYYMMDD_HHMMSS`` name as the replay panel.
+        """
+        entries: list[dict[str, Any]] = list(self._read_index())
+        root = self._root()
+        for manifest in sorted(root.glob("session_*/session.json")):
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            session_name = manifest.parent.name
+            for frame in data.get("frames", []) if isinstance(data, dict) else []:
+                seq = int(frame.get("seq") or 0)
+                for wave in frame.get("waveforms", []):
+                    rel = str(wave.get("file") or "")
+                    if not rel or not (manifest.parent / rel).is_file():
+                        continue
+                    file_key = f"{session_name}/{rel}"
+                    entries.append({
+                        "id": file_key,
+                        "file": file_key,
+                        "channel": wave.get("channel", ""),
+                        "mode": frame.get("waveform_mode", ""),
+                        "format": "csv",
+                        "points": int(wave.get("points") or 0),
+                        "saved_at": frame.get("saved_at", ""),
+                        "xincrement": wave.get("xincrement", 0),
+                        # One dropdown entry per recorded frame: selecting it
+                        # overlays all channels captured in that frame.
+                        "group": f"{session_name}/frame_{seq:04d}",
+                        "session": session_name,
+                        "frame": seq,
+                        "source": "recorded_session",
+                    })
         return {"ok": True, "count": len(entries), "snapshots": entries}
 
     def load_snapshot(self, name: str) -> dict[str, Any]:
-        root = self._waveform_root()
-        target = self._resolve_in(root, name)
+        # Nested names (recorded sessions) are relative to captures/, plain
+        # snapshot names to captures/waveforms/. Both stay inside that root.
+        # Decode once here so URL-encoded '/' (%2F) also counts as nested.
+        decoded = unquote(name)
+        root = self._root() if "/" in decoded or "\\" in decoded else self._waveform_root()
+        target = self._resolve_in(root, decoded)
         wf = read_waveform_file(target)
         return waveform_payload(wf, source="snapshot", id=name, file=name, path=str(target), saved=True)
 
@@ -1342,7 +1384,7 @@ CONSOLE_HTML = """<!doctype html>
      <button onclick="waveZoomFactor(0.6)">放大</button><button onclick="waveZoomFactor(1.6)">缩小</button>
      <button onclick="waveReset()">复位</button>
     </div>
-    <div class="row"><label>历史会话（选中即叠加该会话全部通道；顶部通道框可再筛选）</label><select id="sessionSel" onchange="loadSession()"><option value="">— 加载中 —</option></select><button onclick="refreshSnaps(true)">刷新列表</button></div>
+    <div class="row"><label>历史会话（含快照与录屏会话的波形；选中即叠加该会话全部通道，顶部通道框可再筛选）</label><select id="sessionSel" onchange="loadSession()"><option value="">— 加载中 —</option></select><button onclick="refreshSnaps(true)">刷新列表</button></div>
     <pre id="wvMsg"></pre>
    </div>
   </div>
@@ -1616,8 +1658,12 @@ let SNAPS=[],SESSIONS=[];
 function snapKey(s){return s.group||(s.file.match(/^wave_\\d{8}_\\d{6}/)||[s.file])[0];}
 // Session label: newest saved_at first; show channel list so users can tell batches apart.
 function sessionLabel(items){
- const stamp=(items[0].saved_at||items[0].file||'').replace('T',' ').replace(/[+-]\\d{4}$/,'');
  const chans=[...new Set(items.map(s=>s.channel.replace('CHANnel','CH')))].join('/');
+ // Recorded frames carry the same session_YYYYMMDD_HHMMSS name as the replay
+ // panel, so use it verbatim to make the two lists easy to match by eye.
+ const m=(items[0].group||'').match(/^(session_[^/]+)\\/frame_(\\d+)$/);
+ if(m)return m[1]+' 帧'+parseInt(m[2])+' · '+items.length+' 通道 ('+chans+')';
+ const stamp=(items[0].saved_at||items[0].file||'').replace('T',' ').replace(/[+-]\\d{4}$/,'');
  return stamp+' · '+items.length+' 通道 ('+chans+')';
 }
 // Load one or more saved snapshots and overlay them as separate coloured series.

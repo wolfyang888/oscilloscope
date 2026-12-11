@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from dho_capture.config import Config, HttpConfig, StorageConfig
@@ -714,3 +716,64 @@ def test_recover_respects_cooldown(monkeypatch, tmp_path):
     # so the caller surfaces the error instead of hiding a sick device.
     assert service.recover_if_wedged(exc) is False
     assert calls["clear"] == 1
+
+
+# ----- waveform page can load frames recorded by the replay sessions -------
+
+def test_recorded_session_frames_are_selectable_snapshots(tmp_path):
+    """The waveform dropdown must expose recording-session CSVs too.
+
+    record_screen() writes directly to captures/session_*/waveforms/ and never
+    touches waveform_index.json, so those waveforms used to be invisible to
+    the waveform page even though the replay panel listed the session.
+    """
+    import json
+    import shutil
+    from urllib.parse import quote
+
+    service = _service(tmp_path)
+    saved = service.waveform_snapshot({"channel": "CHANnel1", "points": 64})
+
+    session_name = "session_20261210_193718"
+    session_dir = tmp_path / session_name
+    (session_dir / "waveforms").mkdir(parents=True)
+    rel = "waveforms/wave_000004_ch1.csv"
+    shutil.copy(Path(service._waveform_root()) / saved["file"], session_dir / rel)
+    (session_dir / "session.json").write_text(json.dumps({
+        "name": session_name,
+        "frame_count": 1,
+        "frames": [{
+            "seq": 4,
+            "file": None,
+            "saved_at": "2026-12-10T19:37:18+08:00",
+            "waveform_mode": "NORMal",
+            "waveforms": [{
+                "channel": "CHANnel1",
+                "file": rel,
+                "points": 64,
+                "xincrement": 1e-6,
+            }],
+        }],
+    }, ensure_ascii=False), encoding="utf-8")
+
+    entries = service.list_snapshots()["snapshots"]
+    entry = next(e for e in entries if e.get("session") == session_name)
+    assert entry["file"] == f"{session_name}/{rel}"
+    assert entry["group"] == f"{session_name}/frame_0004"
+    assert entry["frame"] == 4
+
+    loaded = service.load_snapshot(entry["file"])
+    assert loaded["points"] == 64
+    assert loaded["file"] == entry["file"]
+
+    # The browser sends encodeURIComponent(), which escapes '/' as %2F.
+    assert service.load_snapshot(quote(entry["file"], safe=""))["points"] == 64
+
+    # Plain snapshots keep working with their short names.
+    assert service.load_snapshot(saved["file"])["points"] == 64
+
+
+def test_load_snapshot_rejects_paths_outside_captures(tmp_path):
+    service = _service(tmp_path)
+    with pytest.raises(DhoCaptureError):
+        service.load_snapshot("../../etc/passwd")

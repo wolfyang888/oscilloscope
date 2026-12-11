@@ -132,3 +132,12 @@ def test_replay_draws_polyline_not_zero_length_segments():
     assert "const per=vv.length/cv.width;" in CONSOLE_HTML
     assert "cx.lineTo(x+0.5,y(mn))" in CONSOLE_HTML
     assert "cx.moveTo(x+0.5,y(mn));cx.lineTo(x+0.5,y(mx))" not in CONSOLE_HTML
+
+
+def test_session_dropdown_uses_replay_session_names():
+    """Waveform-page labels must reuse the replay panel's session name."""
+    from dho_capture.server import CONSOLE_HTML
+
+    assert "session_[^/]+" in CONSOLE_HTML
+    assert "m[1]+' 帧'" in CONSOLE_HTML
+    assert "含快照与录屏会话的波形" in CONSOLE_HTML
