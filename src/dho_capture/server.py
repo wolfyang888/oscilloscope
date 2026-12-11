@@ -617,6 +617,29 @@ class ScopeService:
         self.waveform_mode = canonical
         return {"ok": True, "mode": canonical}
 
+    def max_supported_srate(self) -> dict[str, Any]:
+        """plan3 §6.1: SDK-side highest usable rate for the current interface.
+
+        RIGOL does not publish a separate DHO SDK; this is the software layer's
+        stable transfer ceiling by access mode, not the ADC's hardware RAW rate.
+        Values are the documented starting points and still require on-device
+        confirmation (plan3 §10.3).  The UI uses this as a default only; the
+        actual rate always comes from ``:ACQuire:SRATe?``.
+        """
+        by_mode = {
+            "usb": 6_250_000, "auto": 6_250_000,
+            "vxi11": 1_250_000, "lan": 1_250_000,
+            "socket": 1_250_000, "lan_socket": 1_250_000,
+        }
+        mode = str(self.config.connection.mode).lower()
+        hz = by_mode.get(mode, 6_250_000)
+        return {
+            "ok": True,
+            "srate_hz": hz,
+            "mode": mode,
+            "basis": "USB TMC / LAN 带宽表（待设备实测确认）",
+        }
+
     def acquire_settings(self) -> dict[str, Any]:
         """Read the acquisition settings that determine the effective rate."""
         if self.state.connected:
@@ -1335,6 +1358,8 @@ CONSOLE_HTML = """<!doctype html>
  .bar button{width:auto;margin:0;padding:6px 10px}
  .bar input[type=range]{flex:1;min-width:180px;padding:0}
  .bar select{width:auto;padding:5px}
+ .secTitle{font-size:11px;color:#7ee787;margin:14px 0 4px;padding-bottom:4px;border-bottom:1px solid #30363d;font-weight:600}
+ .hide{display:none!important}
 </style></head><body>
 <header><span class="dot" id="dot"></span><h1>DHO924S 控制台</h1>
 <button class="headerBtn primary" onclick="openRemoteControl()" title="打开示波器内置 Web Control 远程桌面">远程控制</button>
@@ -1343,18 +1368,86 @@ CONSOLE_HTML = """<!doctype html>
 <span id="idn" style="font-size:12px;color:#8b949e"></span></header>
 <main>
  <div>
-  <div class="card"><h2>设备连接（USB / LAN）</h2>
+  <div class="card" id="senderCard"><h2>发送方配置（事件触发配置）</h2>
    <div class="row">
-    <select id="connMode"><option value="auto">auto</option><option value="usb">USB TMC</option><option value="lan">LAN VXI-11</option><option value="socket">LAN Socket</option></select>
-    <input id="connIp" placeholder="示波器 IP，如 192.168.1.100">
+    <div><label>设备类型</label><select id="sdDeviceType" onchange="updateSenderVisibility()"><option value="embedded">嵌入式设备</option><option value="generator">信号发生器</option></select></div>
+    <div><label>接入方式</label><select id="sdMode" onchange="updateSenderVisibility()"><option value="serial">串口</option><option value="network">网络</option><option value="usb">USB</option></select></div>
    </div>
+   <div id="sdSerialParams">
+    <label>串口端口 / 波特率（含 USB CDC 虚拟串口）</label>
+    <div class="row"><input id="syPort" placeholder="COM5"><input id="syBaud" type="number" value="115200"></div>
+   </div>
+   <div id="sdNetworkParams" class="hide">
+    <div class="row">
+     <div><label>角色</label><select id="sdNetRole"><option value="server">PC 监听</option><option value="client">PC 主动连接</option></select></div>
+     <div><label>协议</label><select id="sdNetProto"><option value="tcp">TCP</option><option value="udp">UDP</option></select></div>
+     <div><label>帧定界</label><select id="sdNetFraming"><option value="length_prefix">长度前缀</option><option value="line">换行</option><option value="raw">整包</option></select></div>
+    </div>
+    <div class="row">
+     <div><label>IP</label><input id="sdNetHost" placeholder="192.168.1.50"></div>
+     <div><label>端口</label><input id="sdNetPort" type="number" value="9000"></div>
+     <div><label>编码</label><select id="sdNetEncoding"><option value="raw">原始字节</option><option value="hex">十六进制文本</option></select></div>
+     <div><label>超时 (ms)</label><input id="sdNetTimeout" type="number" value="2000"></div>
+    </div>
+   </div>
+   <div id="sdUsbParams" class="hide">
+    <label>USB 接口类型</label>
+    <select id="sdUsbIf" onchange="updateSenderVisibility()"><option value="cdc">CDC 虚拟串口</option><option value="usbtmc">USBTMC</option><option value="vendor">厂商自定义</option></select>
+    <div id="sdUsbCdcParams">
+     <div class="row"><input id="sdUsbPort" placeholder="COM7"><input id="sdUsbBaud" type="number" value="115200"></div>
+    </div>
+    <div id="sdUsbIdParams" class="hide">
+     <div class="row"><input id="sdUsbVid" value="0x1AB1" title="USB VID"><input id="sdUsbPid" value="0x044C" title="USB PID"><input id="sdUsbSerial" placeholder="序列号（可选）"></div>
+     <label>下发码型命令模板（{hex} 为十六进制载荷）</label>
+     <input id="sdUsbCmd" placeholder=":SOURce:DATA {hex}">
+    </div>
+   </div>
+   <div id="sdNoTextHint" class="hint hide">该接口通常拿不到文本日志：请把日志源切到「发送完成状态」，或改用接收方同步头触发；规则表中的关键字不会生效。</div>
+   <div class="secTitle">日志源（通道②）</div>
+   <label>类型</label>
+   <select id="sdLogKind" onchange="updateSenderVisibility()"><option value="text">文本日志</option><option value="vector">测试向量文件</option><option value="status">发送完成状态</option></select>
+   <div id="sdLogTextParams">
+    <div class="row">
+     <div><label>行编码</label><select id="sdLogEncoding"><option value="utf-8">UTF-8</option><option value="gbk">GBK</option><option value="hex">HEX</option></select></div>
+     <label class="caseLbl"><input type="checkbox" id="sdStripTs"> 去掉行首时间戳</label>
+    </div>
+   </div>
+   <div id="sdLogVectorParams" class="hide">
+    <div class="row"><input id="sdVectorFile" placeholder="vectors/a1.hex"><select id="sdVectorFormat"><option value="hex">hex</option><option value="bin">bin</option><option value="ascii">ascii</option></select><input id="sdFrameMs" type="number" value="0" title="帧间隔 ms，0=立即"></div>
+   </div>
+   <div id="sdLogStatusParams" class="hide">
+    <div class="row"><input id="sdPollCmd" placeholder=":SYSTem:STATus?"><input id="sdPollMs" type="number" value="50" title="轮询间隔 ms"></div>
+   </div>
+   <div class="secTitle">Golden（A1）</div>
    <div class="row">
-    <input id="connPort" type="number" value="5025" title="SCPI socket 端口">
-    <input id="connVid" value="0x1AB1" title="USB VID">
-    <input id="connPid" value="0x044C" title="USB PID">
+    <div><label>来源</label><select id="sdGoldenSource"><option value="file">测试向量文件</option><option value="downlink">PC 下发码型</option><option value="tap">旁路字节</option></select></div>
+    <div><label>文件</label><input id="sdGoldenFile" placeholder="vectors/a1.hex"></div>
    </div>
-   <div class="row"><button onclick="listConnections()">扫描设备</button><button class="primary" onclick="applyConnection()">应用并连接</button><button onclick="resetUsb()" title="释放并重新打开 USB 设备句柄，清除停滞的 Bulk 管道">USB 复位</button><span id="usbState" class="usbChip" title="USB 设备句柄当前归属，由 GET /api/v1/usb/diagnostics 得出">USB —</span></div>
-   <pre id="connOut">未连接。选择 USB 或填写 IP 后点「应用并连接」。</pre>
+   <label>同步头（用于 A1 / A11 对齐）</label><input id="sdSyncHeader" value="AA 55 A6 5A">
+   <div class="secTitle">事件触发配置（发送方）</div>
+   <label>采集模式（命中后怎么冻结波形）</label>
+   <select id="syMode" title="freeze=启动时预置触发并连续采集，命中即 STOP；rearm=命中后才武装单次触发">
+    <option value="freeze">freeze（推荐）— 启动时预置触发并连续采集，命中即冻结</option>
+    <option value="rearm">rearm — 命中后才武装单次触发，抓下一个触发事件</option>
+   </select>
+   <div class="mini">freeze 用预触发缓冲保住日志那一刻的波形；要求时基窗口大于「命中→冻结」延迟（约 0.1~0.5 s），建议 ≥ 200 ms/div。rearm 抓的是日志之后的另一个事件，与日志无时间关联。</div>
+   <label class="caseLbl" title="证据写完并算完哈希后再 :RUN，保证连续命中每次都是新波形"><input type="checkbox" id="syResume" checked> 抓拍完成后自动恢复采集（连续抓拍必开）</label>
+   <label>规则公共设置（对所有规则生效，不必每条重复填）</label>
+   <div class="commonRow">
+    <select id="syAction" title="所有规则命中后执行的动作"><option value="trigger_capture">trigger_capture（完整证据链）</option><option value="capture">capture（仅截图）</option><option value="record_screen">record_screen（多帧）</option></select>
+    <label class="caseLbl" title="勾选后不区分大小写"><input type="checkbox" id="syIgnoreCase"> 忽略大小写</label>
+    <label class="caseLbl">冷却ms <input id="syCool" type="number" value="2000" min="0" title="每条规则各自的冷却时间"></label>
+   </div>
+   <div class="mini">多条规则是「或」关系：任意一条命中即抓拍；同一行日志同时命中多条会抓拍多次，请用互斥的关键字避免重复。关键字/正则针对每一个统一事件文本，不是下面的测试样例。</div>
+   <div class="ruleHead"><span>名称</span><span>匹配方式</span><span>关键字/正则</span><span></span></div>
+   <div id="ruleRows"></div>
+   <button onclick="addRule()">+ 添加规则</button>
+   <label>测试匹配（不接设备、不开串口也能验证规则）</label>
+   <div class="row"><input id="sySample" placeholder="粘贴一行样例日志，如 [12:00] ERROR=0x0001 code=5"><button onclick="testRules()">测试匹配</button></div>
+   <div class="row"><button id="btnSyncStart" class="primary" onclick="syncStart()">启动联动</button><button class="warn" onclick="syncStop()">停止并生成报告</button></div>
+   <div class="row"><button onclick="syncReport()">打开证据报告</button><button onclick="syncVerify()">链校验</button></div>
+   <pre id="sdEndpointState">端点状态：串口 / 未启动</pre>
+   <pre id="syncOut">未启动。配置规则后点「启动联动」。</pre>
   </div>
   <div class="card"><h2>屏幕预览 / 波形数据</h2>
    <div class="tabs"><button id="tabShot" class="sel" onclick="switchTab('shot')">屏幕截图</button><button id="tabWave" onclick="switchTab('wave')">波形数据</button></div>
@@ -1392,48 +1485,28 @@ CONSOLE_HTML = """<!doctype html>
   </div>
  </div>
  <div>
-  <div class="card"><h2>触发设置</h2>
-   <label>触发源</label><select id="source"><option>CHANnel1</option><option>CHANnel2</option><option>CHANnel3</option><option>CHANnel4</option></select>
-   <label>边沿</label><select id="slope"><option>POSitive</option><option>NEGative</option><option>RFALl</option></select>
-   <label>电平 (V)</label><input id="level" type="number" step="0.1" value="1.0">
-   <label>扫描方式</label><select id="sweep"><option>AUTO</option><option>NORMal</option><option>SINGle</option></select>
-   <button onclick="setTrigger()">应用触发设置</button>
-   <button onclick="fire()">强制触发</button>
-   <button class="primary" onclick="waitTrigger()">等待触发并截图</button>
-   <pre id="trigOut"></pre></div>
-  <div class="card"><h2>串口日志规则触发（证据链）</h2>
-   <label>串口端口 / 波特率</label>
-   <div class="row"><input id="syPort" placeholder="COM5"><input id="syBaud" type="number" value="115200"></div>
-   <label>采集模式（命中后怎么冻结波形）</label>
-   <select id="syMode" title="freeze=启动时预置触发并连续采集，命中即 STOP；rearm=命中后才武装单次触发">
-    <option value="freeze">freeze（推荐）— 启动时预置触发并连续采集，命中即冻结</option>
-    <option value="rearm">rearm — 命中后才武装单次触发，抓下一个触发事件</option>
-   </select>
-   <div class="mini">freeze 用预触发缓冲保住日志那一刻的波形；要求时基窗口大于「命中→冻结」延迟（约 0.1~0.5 s），建议 ≥ 200 ms/div。rearm 抓的是日志之后的另一个事件，与日志无时间关联。</div>
-   <label class="caseLbl" title="证据写完并算完哈希后再 :RUN，保证连续命中每次都是新波形"><input type="checkbox" id="syResume" checked> 抓拍完成后自动恢复采集（连续抓拍必开）</label>
-   <label>规则公共设置（对所有规则生效，不必每条重复填）</label>
-   <div class="commonRow">
-    <select id="syAction" title="所有规则命中后执行的动作"><option value="trigger_capture">trigger_capture（完整证据链）</option><option value="capture">capture（仅截图）</option><option value="record_screen">record_screen（多帧）</option></select>
-    <label class="caseLbl" title="勾选后不区分大小写"><input type="checkbox" id="syIgnoreCase"> 忽略大小写</label>
-    <label class="caseLbl">冷却ms <input id="syCool" type="number" value="2000" min="0" title="每条规则各自的冷却时间"></label>
+  <div class="card" id="receiverCard"><h2>接收方配置</h2>
+   <div class="secTitle">设备连接（示波器 / USB TMC 或 LAN VXI-11）</div>
+   <div class="row">
+    <select id="connMode"><option value="auto">auto</option><option value="usb">USB TMC</option><option value="vxi11">LAN VXI-11（未实测）</option><option value="lan_socket">LAN Socket（兼容备选）</option></select>
+    <input id="connIp" placeholder="示波器 IP，如 192.168.1.100">
    </div>
-   <div class="mini">多条规则是「或」关系：任意一条命中即抓拍；同一行日志同时命中多条会抓拍多次，请用互斥的关键字避免重复。关键字/正则针对每一行串口日志文本，不是下面的测试样例。</div>
-   <div class="ruleHead"><span>名称</span><span>匹配方式</span><span>关键字/正则</span><span></span></div>
-   <div id="ruleRows"></div>
-   <button onclick="addRule()">+ 添加规则</button>
-   <label>测试匹配（不接设备、不开串口也能验证规则）</label>
-   <div class="row"><input id="sySample" placeholder="粘贴一行样例日志，如 [12:00] ERROR=0x0001 code=5"><button onclick="testRules()">测试匹配</button></div>
-   <div class="row"><button class="primary" onclick="syncStart()">启动联动</button><button class="warn" onclick="syncStop()">停止并生成报告</button></div>
-   <div class="row"><button onclick="syncReport()">打开证据报告</button><button onclick="syncVerify()">链校验</button></div>
-   <pre id="syncOut">未启动。配置规则后点「启动联动」。</pre></div>
-  <div class="card"><h2>录制（波形数据）</h2>
+   <div class="row">
+    <input id="connPort" type="number" value="5025" title="SCPI socket 端口">
+    <input id="connVid" value="0x1AB1" title="USB VID">
+    <input id="connPid" value="0x044C" title="USB PID">
+   </div>
+   <div class="row"><button onclick="listConnections()">扫描设备</button><button class="primary" onclick="applyConnection()">应用并连接</button><button onclick="resetUsb()" title="释放并重新打开 USB 设备句柄，清除停滞的 Bulk 管道">USB 复位</button><span id="usbState" class="usbChip" title="USB 设备句柄当前归属，由 GET /api/v1/usb/diagnostics 得出">USB —</span></div>
+   <pre id="connOut">未连接。选择 USB 或填写 IP 后点「应用并连接」。</pre>
+   <div class="secTitle">采集 / 录制</div>
    <div class="row"><div><label>间隔 (ms)</label><input id="interval" type="number" value="500"></div>
    <div><label>时长 (s)</label><input id="duration" type="number" value="10"></div></div>
    <div class="row">
     <div><label>取数模式</label><select id="recMode"><option value="NORMal">NORMal（连续）</option><option value="RAW">RAW（冻结全采样）</option></select></div>
-    <div><label>采样率 (Hz)</label><input id="recSrate" type="number" value="6250000"></div>
+    <div><label>采样率 (Hz)</label><input id="recSrate" type="number" placeholder="由 SDK 上限填入" title="留空表示使用 DHO924S SDK 支持的最高采样率"></div>
     <div><label>点数</label><input id="recPoints" type="number" value="1000"></div>
    </div>
+   <div class="mini" id="srateHint">默认值由程序填入「DHO924S SDK 支持的最高采样率」，NORMal 与 RAW 共用；切换取数模式不会重置手动修改值。实际值以回读为准。</div>
    <div class="row"><button onclick="applySrate()">应用采样率</button><button onclick="readAcquire()">读取采集设置</button></div>
    <label>波形通道（必录，至少保留一个；默认 CH1）</label>
    <div class="chbox">
@@ -1448,7 +1521,17 @@ CONSOLE_HTML = """<!doctype html>
    <pre id="recOut">未录制。开始后「开始录制」变灰、「停止录制」可用。</pre>
    <label>回放会话</label><select id="replaySession"><option value="">— 加载中 —</option></select>
    <div class="row"><button onclick="openReplay()">▶ 回放</button><button onclick="refreshReplaySessions()">刷新列表</button></div>
-   <pre id="replayOut"></pre></div>
+   <pre id="replayOut"></pre>
+   <div class="secTitle">触发设置（接收方 / 示波器）</div>
+   <label>触发源</label><select id="source"><option>CHANnel1</option><option>CHANnel2</option><option>CHANnel3</option><option>CHANnel4</option></select>
+   <label>边沿</label><select id="slope"><option>POSitive</option><option>NEGative</option><option>RFALl</option></select>
+   <label>电平 (V)</label><input id="level" type="number" step="0.1" value="1.0">
+   <label>扫描方式</label><select id="sweep"><option>AUTO</option><option>NORMal</option><option>SINGle</option></select>
+   <button onclick="setTrigger()">应用触发设置</button>
+   <button onclick="fire()">强制触发</button>
+   <button class="primary" onclick="waitTrigger()">等待触发并截图</button>
+   <pre id="trigOut"></pre>
+  </div>
   <div class="card"><h2>文件</h2><pre id="files"></pre></div>
  </div>
 </main>
@@ -1744,7 +1827,9 @@ async function listConnections(){
   platform:d.platform,hint:d.hint});}
 async function applyConnection(){
  const hex=s=>{const n=parseInt(s,0);return Number.isNaN(n)?0:n;};
- const body={mode:document.getElementById('connMode').value,
+ const uiMode=document.getElementById('connMode').value;
+ const mode=uiMode==='vxi11'?'lan':uiMode==='lan_socket'?'socket':uiMode;
+ const body={mode:mode,
   ip:document.getElementById('connIp').value.trim(),
   port:parseInt(document.getElementById('connPort').value)||5025,
   vid:hex(document.getElementById('connVid').value),
@@ -1829,13 +1914,72 @@ async function testRules(){
   }catch(e){return r.name+' → 测试失败: '+e;}
  }));
  out('syncOut','样例日志: '+(sample||'(空)')+String.fromCharCode(10)+lines.join(String.fromCharCode(10)));}
+function setVisible(id,show){const el=document.getElementById(id);if(el)el.classList.toggle('hide',!show);}
+function updateSenderVisibility(){
+ const val=id=>document.getElementById(id).value;
+ const mode=val('sdMode'), usbIf=val('sdUsbIf'), logKind=val('sdLogKind');
+ setVisible('sdSerialParams',mode==='serial');
+ setVisible('sdNetworkParams',mode==='network');
+ setVisible('sdUsbParams',mode==='usb');
+ setVisible('sdUsbCdcParams',mode==='usb'&&usbIf==='cdc');
+ setVisible('sdUsbIdParams',mode==='usb'&&usbIf!=='cdc');
+ setVisible('sdLogTextParams',logKind==='text');
+ setVisible('sdLogVectorParams',logKind==='vector');
+ setVisible('sdLogStatusParams',logKind==='status');
+ const noText=val('sdDeviceType')==='generator'||(mode==='usb'&&usbIf!=='cdc')||logKind==='status';
+ setVisible('sdNoTextHint',noText);
+ validateSenderConfig();}
+function senderConfigPayload(){
+ const v=id=>document.getElementById(id).value.trim();
+ const c=id=>document.getElementById(id).checked;
+ const n=(id,d)=>{const x=parseInt(v(id),10);return Number.isNaN(x)?d:x;};
+ return {device_type:v('sdDeviceType'),mode:v('sdMode'),
+  golden_source:v('sdGoldenSource'),golden_file:v('sdGoldenFile'),sync_header:v('sdSyncHeader'),
+  serial:{port:v('syPort'),baudrate:n('syBaud',115200),bytesize:8,parity:'N',stopbits:1},
+  network:{role:v('sdNetRole'),host:v('sdNetHost'),port:n('sdNetPort',9000),
+   protocol:v('sdNetProto'),framing:v('sdNetFraming'),encoding:v('sdNetEncoding'),timeout_ms:n('sdNetTimeout',2000)},
+  usb:{interface:v('sdUsbIf'),port:v('sdUsbPort'),baudrate:n('sdUsbBaud',115200),
+   vid:v('sdUsbVid'),pid:v('sdUsbPid'),serial:v('sdUsbSerial'),scpi_pattern_cmd:v('sdUsbCmd')},
+  logs:{kind:v('sdLogKind'),line_encoding:v('sdLogEncoding'),strip_timestamp:c('sdStripTs'),
+   vector_file:v('sdVectorFile'),vector_format:v('sdVectorFormat'),frame_interval_ms:n('sdFrameMs',0),
+   poll_cmd:v('sdPollCmd'),poll_interval_ms:n('sdPollMs',50)},
+  events:{capture_mode:v('syMode'),resume_after_capture:c('syResume'),action:v('syAction'),
+   ignore_case:c('syIgnoreCase'),cooldown_ms:n('syCool',2000),rules:collectRules()}};}
+function validateSenderConfig(){
+ const cfg=senderConfigPayload(),btn=document.getElementById('btnSyncStart');
+ let reason='';
+ if(cfg.mode==='serial'&&!cfg.serial.port)reason='串口接入需要填写 COM 口';
+ else if(cfg.mode==='serial'&&!(cfg.serial.baudrate>0))reason='串口接入需要有效波特率';
+ else if(cfg.mode==='network'&&!cfg.network.host)reason='网络接入需要填写 IP';
+ else if(cfg.mode==='network'&&!(cfg.network.port>0))reason='网络接入需要有效端口';
+ else if(cfg.mode==='usb'&&cfg.usb.interface==='cdc'&&!cfg.usb.port)reason='USB CDC 需要填写 COM 口';
+ else if(cfg.logs.kind==='vector'&&!cfg.logs.vector_file)reason='测试向量日志源需要填写文件路径';
+ else if(cfg.logs.kind==='status'&&!cfg.logs.poll_cmd)reason='发送完成状态源需要填写轮询命令';
+ if(btn){btn.disabled=!!reason;btn.title=reason;}
+ const st=document.getElementById('sdEndpointState');
+ if(st)st.textContent='端点状态：'+({serial:'串口',network:'网络',usb:'USB'}[cfg.mode])+
+  ' / 日志源：'+({text:'文本日志',vector:'测试向量',status:'发送完成状态'}[cfg.logs.kind])+
+  (reason?(' / 不可启动：'+reason):' / 就绪');
+ return {ok:!reason,reason:reason};}
+let srateTouched=false;
+async function fillDefaultSrate(){
+ const input=document.getElementById('recSrate'),hint=document.getElementById('srateHint');
+ if(!input||srateTouched)return;
+ try{const d=await j('/api/v1/acquire/default-srate');
+  if(d.ok&&d.srate_hz>0){input.value=d.srate_hz;
+   if(hint)hint.textContent='SDK 默认上限 '+d.srate_hz+' Hz（'+d.basis+'）；实际值以回读为准。';}
+ }catch(e){}}
 async function syncStart(){
  const rules=collectRules();
  if(!rules.length){out('syncOut','请至少添加一条规则');return;}
- const body={port:document.getElementById('syPort').value.trim(),
-  baudrate:parseInt(document.getElementById('syBaud').value)||115200,
-  capture_mode:document.getElementById('syMode').value,rules:rules,
-  resume_after_capture:document.getElementById('syResume').checked};
+ const check=validateSenderConfig();
+ if(!check.ok){out('syncOut',{ok:false,error:check.reason});return;}
+ const cfg=senderConfigPayload();
+ await post('/api/v1/sender/config',cfg);
+ const body={port:cfg.serial.port,baudrate:cfg.serial.baudrate,
+  capture_mode:document.getElementById('syMode').value,
+  rules:cfg.events.rules,
+  resume_after_capture:document.getElementById('syResume').checked,sender:cfg};
  const applied=await post('/api/v1/serial/sync/rules',{rules:rules});
  if(!applied.ok){out('syncOut',applied);return;}
  out('syncOut','启动中…');out('syncOut',await post('/api/v1/serial/sync/start',body));}
@@ -2061,6 +2205,13 @@ async function tick(){
 // Seed one editable example rule so the panel is usable without any setup.
 addRule({name:'err',match:'contains',pattern:'ERROR|FAULT',action:'trigger_capture',
          cooldown_ms:2000,case_sensitive:false});
+updateSenderVisibility();
+document.querySelectorAll('#senderCard input,#senderCard select').forEach(el=>{
+ el.addEventListener('input',validateSenderConfig);
+ el.addEventListener('change',()=>{updateSenderVisibility();validateSenderConfig();});});
+const srateInput=document.getElementById('recSrate');
+if(srateInput)srateInput.addEventListener('input',()=>{srateTouched=true;});
+fillDefaultSrate();
 setInterval(tick,3000);tick();
 j('/api/v1/connections').then(d=>{if(d.active&&d.active.connected){
  out('connOut','已连接: '+d.active.resource+'  ('+d.active.model+')');}}).catch(()=>{});
@@ -2201,6 +2352,26 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/acquire":
             self._guard(lambda: self.service.acquire_settings())
             return
+        if path == "/api/v1/acquire/default-srate":
+            self._json(200, self.service.max_supported_srate())
+            return
+        if path in ("/api/v1/sender/config", "/api/v1/sender/logs", "/api/v1/sender/golden"):
+            cfg = self.service.config.sender
+            if path.endswith("/logs"):
+                data = cfg.logs.__dict__
+            elif path.endswith("/golden"):
+                data = {"golden_source": cfg.golden_source,
+                        "golden_file": cfg.golden_file,
+                        "sync_header": cfg.sync_header}
+            else:
+                data = {"device_type": cfg.device_type, "mode": cfg.mode,
+                        "serial": cfg.serial.__dict__, "network": cfg.network.__dict__,
+                        "usb": cfg.usb.__dict__}
+            self._json(200, {"ok": True, **data})
+            return
+        if path == "/api/v1/sender/devices":
+            self._guard(lambda: self._sender_devices())
+            return
         if path == "/api/v1/connections":
             self._guard(lambda: self.service.list_connections())
             return
@@ -2256,10 +2427,91 @@ class Handler(BaseHTTPRequestHandler):
         }.get(suffix, "application/octet-stream")
         self._send(200, target.read_bytes(), ctype)
 
+    def _sender_devices(self) -> dict[str, Any]:
+        """Best-effort sender-side device enumeration for the config panel."""
+        serial_ports: list[str] = []
+        try:
+            from serial.tools import list_ports
+            serial_ports = [p.device for p in list_ports.comports()]
+        except Exception:  # noqa: BLE001 - pyserial is optional
+            pass
+        usb: list[str] = []
+        try:
+            from .usb_transport import UsbTmcTransport
+            usb = UsbTmcTransport.list_resources()
+        except Exception:  # noqa: BLE001 - no native USB on this platform
+            pass
+        return {
+            "ok": True,
+            "serial": serial_ports,
+            "usb": usb,
+            "network": [],
+            "hint": "网络发送方需填写 IP / 端口；USB CDC 以 COM 口形式出现在串口列表中。",
+        }
+
+    def _apply_sender_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Apply Web-console sender settings to the live config (plan3 §4.6)."""
+        from .models import SerialRule
+
+        cfg = self.service.config.sender
+        legacy = self.service.config.serial
+
+        def as_int(value: Any, default: int) -> int:
+            try:
+                return int(value, 0) if isinstance(value, str) else int(value)
+            except (TypeError, ValueError):
+                return default
+
+        for key in ("device_type", "mode", "golden_source", "golden_file", "sync_header"):
+            if key in payload:
+                setattr(cfg, key, str(payload[key]))
+        for section, target in (
+            ("serial", cfg.serial), ("network", cfg.network),
+            ("usb", cfg.usb), ("logs", cfg.logs)
+        ):
+            values = payload.get(section)
+            if not isinstance(values, dict):
+                continue
+            for key, value in values.items():
+                if hasattr(target, key):
+                    setattr(target, key, value)
+        events = payload.get("events")
+        if isinstance(events, dict):
+            for key in ("capture_mode", "resume_after_capture", "action",
+                        "ignore_case", "cooldown_ms"):
+                if key in events:
+                    setattr(cfg.events, key, events[key])
+            rules = []
+            for entry in events.get("rules", []):
+                rules.append(SerialRule(
+                    name=str(entry.get("name", "")), match=str(entry.get("match", "contains")),
+                    pattern=str(entry.get("pattern", "")), action=str(entry.get("action", "trigger_capture")),
+                    enabled=bool(entry.get("enabled", True)),
+                    cooldown_ms=int(entry.get("cooldown_ms", cfg.events.cooldown_ms)),
+                    case_sensitive=bool(entry.get("case_sensitive", not cfg.events.ignore_case)),
+                    params=dict(entry.get("params") or {}),
+                ))
+            cfg.events.rules = rules
+            legacy.rules = list(rules)
+        # Keep the plan2 view in sync so the unchanged /serial/sync/* routes
+        # and the SenderService default path see the same configuration.
+        legacy.port = cfg.serial.port
+        legacy.baudrate = as_int(cfg.serial.baudrate, 115200)
+        legacy.bytesize = int(cfg.serial.bytesize)
+        legacy.parity = str(cfg.serial.parity)
+        legacy.stopbits = int(cfg.serial.stopbits)
+        if isinstance(events, dict):
+            for key in ("capture_mode", "resume_after_capture"):
+                if key in events:
+                    setattr(legacy.sync, key, events[key])
+        return {"ok": True, "mode": cfg.mode, "rules": len(cfg.events.rules)}
+
     def _sync_call(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         if self.sync is None:
             raise DhoCaptureError("serial sync service unavailable")
         if action == "start":
+            if isinstance(payload.get("sender"), dict):
+                self._apply_sender_config(payload["sender"])
             return self.sync.start(payload)
         if action == "stop":
             return self.sync.stop()
@@ -2349,6 +2601,9 @@ class Handler(BaseHTTPRequestHandler):
             "/api/v1/connections": self.service.configure_connection,
             "/api/v1/usb/reset": self.service.reset_usb,
             "/api/v1/remote-control": lambda b: self.service.remote_control_url(str(b.get("ip", ""))),
+            "/api/v1/sender/config": self._apply_sender_config,
+            "/api/v1/sender/logs": self._apply_sender_config,
+            "/api/v1/sender/golden": self._apply_sender_config,
             "/api/v1/serial/sync/start": lambda b: self._sync_call("start", b),
             "/api/v1/serial/sync/stop": lambda b: self._sync_call("stop", b),
             "/api/v1/serial/sync/rules": lambda b: self._sync_call("set_rules", b),

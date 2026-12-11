@@ -130,6 +130,25 @@ def build_parser() -> argparse.ArgumentParser:
     bdump.add_argument("--bus", type=int, default=1)
     bdump.add_argument("--output", default="", help="CSV output path")
 
+    # --- plan3: byte-level consistency verification -------------------
+    cs = sub.add_parser("consistency", help="RAW capture -> dual decode -> byte comparison")
+    cs_sub = cs.add_subparsers(dest="consistency_action", required=True)
+    cs_run = cs_sub.add_parser("run", help="Run a full consistency verification")
+    cs_run.add_argument("--protocol", default="uart", choices=["uart"])
+    cs_run.add_argument("--channel", default="CHANnel1")
+    cs_run.add_argument("--baudrate", type=int, default=115200)
+    cs_run.add_argument("--golden", required=True, help="A1 vector file (hex/bin/ascii)")
+    cs_run.add_argument("--golden-format", default="hex", choices=["hex", "bin", "ascii"])
+    cs_run.add_argument("--sync-header", default="AA 55 A6 5A")
+    cs_run.add_argument("--alignment", default="sync", choices=["sync", "start"])
+    cs_run.add_argument("--parity", default="N", choices=["N", "EVEN", "ODD"])
+    cs_run.add_argument("--points", type=int, default=0, help="RAW points; 0 = scope default")
+    cs_run.add_argument("--bus", type=int, default=1, help="Scope BUS index; 0 disables engine S")
+    cs_run.add_argument("--session", default="", help="Session directory under captures/consistency")
+    cs_run.add_argument("--output", default="", help="Override the session output directory")
+    cs_report = cs_sub.add_parser("report", help="Regenerate report.html for a session")
+    cs_report.add_argument("--session", required=True, help="Session directory or path")
+
     al = sub.add_parser("align", help="Clock calibration")
     al_sub = al.add_subparsers(dest="align_action", required=True)
     alc = al_sub.add_parser("calibrate", help="Measure calibration and write calibration.json")
@@ -659,6 +678,47 @@ def _run_sync_commands(args: argparse.Namespace) -> int:
     return 1
 
 
+def _run_consistency_command(args: argparse.Namespace) -> int:
+    """plan3 step 4: consistency run / report subcommands."""
+    from .consistency import run_consistency
+    from .consistency_report import load_result, write_report
+    from .golden import load_golden, parse_sync_header
+
+    config = _prepare_config(args)
+    root = Path(args.output) if getattr(args, "output", "") else (
+        Path(config.http.output_root) / "consistency"
+    )
+
+    if args.consistency_action == "report":
+        candidate = Path(args.session)
+        session_dir = candidate if (candidate / "result.json").is_file() else root / candidate
+        result = load_result(session_dir)
+        path = write_report(session_dir, result)
+        print(json.dumps({"ok": True, "report": str(path),
+                          "verdict": result.get("verdict")}, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.consistency_action != "run":
+        return 1
+    a1 = load_golden(args.golden, fmt=args.golden_format)
+    session = args.session or time.strftime("session_%Y%m%d_%H%M%S")
+    session_dir = root / session
+    transport, desc = make_transport(config)
+    try:
+        transport.connect(desc)
+        result = run_consistency(
+            transport, a1=a1, baudrate=args.baudrate, channel=args.channel,
+            bus=args.bus, sync_header=parse_sync_header(args.sync_header),
+            points=args.points or None, output_dir=session_dir,
+            parity=args.parity, alignment=args.alignment,
+            golden_path=Path(args.golden),
+        )
+    finally:
+        transport.close()
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -676,6 +736,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command in ("serial-sync", "bus", "align"):
         return _run_sync_commands(args)
+
+    if args.command == "consistency":
+        return _run_consistency_command(args)
 
     try:
         result = run(args)

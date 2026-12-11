@@ -143,6 +143,34 @@ def test_session_dropdown_uses_replay_session_names():
     assert "含快照与录屏会话的波形" in CONSOLE_HTML
 
 
+def test_plan3_sender_and_receiver_panels():
+    """plan3 §4.5: sender panel plus a single merged receiver panel."""
+    assert 'id="senderCard"' in CONSOLE_HTML
+    assert 'id="receiverCard"' in CONSOLE_HTML
+    for control in ("sdDeviceType", "sdMode", "sdNetHost", "sdUsbIf",
+                    "sdLogKind", "sdGoldenSource", "sdEndpointState"):
+        assert f'id="{control}"' in CONSOLE_HTML, f"missing sender control {control}"
+    assert "事件触发配置（发送方）" in CONSOLE_HTML
+    assert "触发设置（接收方 / 示波器）" in CONSOLE_HTML
+    assert "设备连接（示波器 / USB TMC 或 LAN VXI-11）" in CONSOLE_HTML
+    assert "采集 / 录制" in CONSOLE_HTML
+    assert 'value="vxi11"' in CONSOLE_HTML
+    assert 'value="lan_socket"' in CONSOLE_HTML
+    assert "6250000" not in CONSOLE_HTML
+
+
+def test_plan3_dynamic_visibility_and_validation():
+    js = _script()
+    for name in ("function updateSenderVisibility", "function validateSenderConfig",
+                 "function senderConfigPayload", "async function fillDefaultSrate"):
+        assert name in js, f"missing {name}"
+    start = js.split("async function syncStart", 1)[1]
+    start = start.split("function syncStop", 1)[0]
+    assert "validateSenderConfig()" in start
+    assert "'/api/v1/sender/config'" in start
+    assert "cfg.events.rules" in start
+
+
 def test_replay_hover_readout_uses_matching_channel_colours():
     """Paused replay must show per-channel values in the trace's own colour."""
     from dho_capture.server import CONSOLE_HTML

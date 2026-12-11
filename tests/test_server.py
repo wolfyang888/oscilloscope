@@ -8,7 +8,7 @@ import pytest
 
 from dho_capture.config import Config, HttpConfig, StorageConfig
 from dho_capture.errors import DhoCaptureError, ScopeTimeoutError
-from dho_capture.server import ScopeService
+from dho_capture.server import Handler, ScopeService
 
 from fake_transport import FakeScope
 
@@ -61,6 +61,35 @@ def test_acquire_settings_and_sample_rate(tmp_path):
     assert out["actual_hz"] == pytest.approx(1.25e6)
     assert out["clamped"] is False
     assert scope.wrote(":TIMebase:MAIN:SCALe 0.05")
+
+
+def test_max_supported_srate_uses_interface_bandwidth_table(tmp_path):
+    service = _service(tmp_path)
+    default = service.max_supported_srate()
+    assert default["srate_hz"] == 6_250_000
+    assert "待设备实测" in default["basis"]
+    service.config.connection.mode = "lan_socket"
+    assert service.max_supported_srate()["srate_hz"] == 1_250_000
+
+
+def test_sender_config_api_updates_live_config(tmp_path):
+    service = _service(tmp_path)
+    handler = type("Stub", (), {"service": service})()
+    out = Handler._apply_sender_config(handler, {
+        "mode": "network",
+        "network": {"host": "192.168.1.50", "port": 9000, "encoding": "hex"},
+        "logs": {"kind": "vector", "vector_file": "a1.hex"},
+        "events": {
+            "capture_mode": "rearm", "resume_after_capture": False,
+            "rules": [{"name": "done", "match": "contains", "pattern": "DONE",
+                       "action": "trigger_capture", "cooldown_ms": 100}],
+        },
+    })
+    assert out == {"ok": True, "mode": "network", "rules": 1}
+    assert service.config.sender.mode == "network"
+    assert service.config.sender.logs.kind == "vector"
+    assert service.config.serial.sync.capture_mode == "rearm"
+    assert service.config.serial.rules[0].name == "done"
 
 
 def test_record_screen_supports_raw_mode(tmp_path):

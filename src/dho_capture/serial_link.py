@@ -70,6 +70,7 @@ class SerialReader:
 
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._handle: Any | None = None
         self._seq = 0
         self._recent: deque[LogLine] = deque(maxlen=max(1, int(getattr(port_cfg, "buffer_lines", 2000))))
         self._stats = {
@@ -148,6 +149,7 @@ class SerialReader:
             try:
                 handle = self._factory(**self._serial_kwargs())
                 with self._lock:
+                    self._handle = handle
                     self._stats["connected"] = True
                     self._stats["last_error"] = ""
                 backoff_ms = self.reconnect_ms  # successful open resets backoff
@@ -168,6 +170,7 @@ class SerialReader:
                     except Exception:  # noqa: BLE001
                         pass
                 with self._lock:
+                    self._handle = None
                     self._stats["connected"] = False
 
             if self._stop.is_set():
@@ -220,6 +223,13 @@ class SerialReader:
     def _decode_and_emit(self, raw: bytes, truncated: bool = False) -> None:
         text = raw.decode("utf-8", errors="replace").rstrip("\r")
         self._emit(text, truncated)
+
+    def write(self, data: bytes) -> int:
+        """Write raw bytes to the active serial handle (sender downlink)."""
+        with self._lock:
+            if self._handle is None:
+                raise RuntimeError("serial port is not connected")
+            return int(self._handle.write(data))
 
     # ----- introspection ---------------------------------------------
     def recent_lines(self, count: int | None = None) -> list[LogLine]:

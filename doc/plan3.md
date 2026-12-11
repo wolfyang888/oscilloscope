@@ -3,7 +3,7 @@
 > 目标：发送方 A 发送数据 A1，经链路传输后被示波器采样得到 B1，对 B1 解码得到 A11，比对 A1 与 A11 是否一致。
 > v1 初稿于 2026-12-09 16:16 生成；v2 于同日 16:50 起逐条对照工程源码、本机 RIGOL 编程手册、sigrok 源码和 GitHub API 审核后改写；v3 于 2026-12-10 新增「发送方 / 接收方角色抽象、多接入方式适配、Web 控制台界面重构」需求；v3.1 于 2026-12-11 按用户确认结果修订（USB、LAN VXI-11、独立日志源模块、一致性面板延后）；v3.2 于 2026-12-11 确认接收方界面设计，并补充取数模式的采样率默认值规则（normal / raw 均默认取 DHO924S SDK 支持的最高采样率，而非硬件 RAW 采样率）。
 > 与 `plan2.md` 的区别：plan2 解决「串口日志与波形如何对齐并组成证据链」；本方案解决「发送的原始字节与解码出的字节是否逐一相同」。
-> **v3.2 当前状态：接收方界面设计已确认，采样率默认值规则已补入。本版只更新本文档，未改动任何代码、未提交 Git。**
+> **v3.2 当前状态：接收方界面设计已确认，采样率默认值规则已补入；2026-12-11 在 `v2.0` 分支上完成步骤 0（端点/日志源/串口泛化/网络与 USB 适配器/界面重构）与步骤 1~4（RAW 采集、双引擎解码、对齐比对、报告与 CLI），全量 251 项测试通过。步骤 5（sigrok）、6（多协议）、7（证据链接入）与步骤 0.7 的真机端到端联调仍未做；LAN VXI-11 仍为未实测。**
 
 ---
 
@@ -962,6 +962,23 @@ A1 与 A11 必须从同一个字节开始比较，否则会整帧错位、全部
 8. **v3 新增**：各事件源（文本日志 / 状态轮询）下「事件到达 PC → `:STOP`」的实际延迟，用于确定时基窗口建议值。
 
 ---
+
+## 12. 实施进度（2026-12-11，分支 v2.0）
+
+| 步骤 | 状态 | 交付物 / 说明 |
+|---|---|---|
+| 0.1 | 完成 | `endpoints.py` 接口 + `config.py` 的 `[sender]` / `[receiver]` 段，旧段别名保留；新增 `tests/test_config_plan3.py`、`tests/test_endpoints.py` 覆盖 |
+| 0.3 | 完成 | `sender_service.py` 泛化为 `SenderEndpoint + LogSource`；`serial_service.SerialSyncService` 保留为别名；原串口证据链测试全部通过 |
+| 0.4 / 0.5 | 完成 | `sender_adapters.py`：`SerialEndpoint`、`SocketEndpoint`（TCP/UDP、三种帧定界、raw/hex）、`UsbEndpoint`（CDC / USBTMC / vendor）；回环测试见 `tests/test_sender_adapters.py` |
+| 0.6 | 完成 | `log_source.py`：文本日志 / 测试向量 / 发送完成状态三类统一 `Event`；三类事件都驱动同一 `RuleEngine` |
+| 0.2 | 完成 | 控制台合并为「发送方配置」与「接收方配置」卡片；新增接入方式 / 日志源 / Golden 动态参数区；采样率默认值改为后端 `max_supported_srate()` 填入，移除界面硬编码 6.25 MHz |
+| 1 | 完成 | `capture_raw.py` + `logic.py`：`:STOP → RAW → 读波形 → :RUN`，采样率 / 采集类型 / 点数前置检查，阈值与滞回由信号统计得到 |
+| 2 | 完成 | `uart_replay.py` 扩展校验位、帧/校验错误事件、每字节时间范围与位位置；`bus_events_to_records()` 统一内置解码器输出；双引擎分歧判 `INCONCLUSIVE` |
+| 3 | 完成 | `golden.py` + `consistency.py`：A1 加载 / 可复现测试向量、同步头对齐、`difflib` 逐字节比对、`PASS/FAIL/INCONCLUSIVE` 与四类差异 |
+| 4 | 完成 | `consistency_report.py` + CLI `consistency run/report`：结果写入 `captures/consistency/<会话>/`，输出 `result.json` 与离线 `report.html` |
+| 0.7、5、6、7 | 待做 | 真机端到端联调；sigrok 可选引擎；I2C/SPI/CAN/LIN 多协议；证据链接入 |
+
+验收：全量 **251 passed**；`tests/test_console_html.py` 在存在 `node` 时执行 `node --check` 且通过。LAN VXI-11 与 SDK 最高采样率实测值仍按 §10.3 待设备确认。
 
 ## 11. 参考链接
 

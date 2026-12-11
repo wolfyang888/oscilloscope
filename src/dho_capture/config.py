@@ -1,14 +1,23 @@
-"""Configuration loading and validation from TOML files."""
+"""Configuration loading and validation from TOML files.
+
+plan3 v3 adds ``[sender]`` / ``[receiver]`` sections.  The legacy ``[serial]``,
+``[connection]`` and ``[trigger]`` sections remain readable; new sections win
+when both are present.  The legacy ``Config`` fields are still populated from
+the effective values so existing callers do not need to change.
+"""
 
 from __future__ import annotations
 
+import logging
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
 from .errors import ConfigError
 from .models import SerialRule, TriggerConfig
+
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass
@@ -139,6 +148,115 @@ class SerialConfig:
 
 
 @dataclass
+class SenderSerialConfig:
+    """``[sender.serial]``: CDC-USB uses the same parameters as a serial port."""
+
+    port: str = "COM3"
+    baudrate: int = 115200
+    bytesize: int = 8
+    parity: str = "N"
+    stopbits: int = 1
+
+
+@dataclass
+class SenderNetworkConfig:
+    """``[sender.network]``: sender-side data / event channel, independent of the scope LAN."""
+
+    role: str = "server"
+    host: str = ""
+    port: int = 9000
+    protocol: str = "tcp"
+    framing: str = "length_prefix"
+    encoding: str = "raw"
+    timeout_ms: int = 2000
+
+
+@dataclass
+class SenderUsbConfig:
+    """``[sender.usb]``: CDC is a COM port; USBTMC/vendor use SCPI commands."""
+
+    interface: str = "cdc"
+    port: str = "COM7"
+    baudrate: int = 115200
+    vid: int = 0x1AB1
+    pid: int = 0x044C
+    serial: str = ""
+    scpi_pattern_cmd: str = ""
+
+
+@dataclass
+class SenderLogsConfig:
+    """``[sender.logs]``: the single event-source entry point (plan3 §3.4)."""
+
+    kind: str = "text"
+    line_encoding: str = "utf-8"
+    strip_timestamp: bool = False
+    vector_file: str = ""
+    vector_format: str = "hex"
+    frame_interval_ms: int = 0
+    poll_cmd: str = ""
+    poll_interval_ms: int = 50
+
+
+@dataclass
+class SenderEventsConfig:
+    """``[sender.events]``: sender-side event trigger (not the scope trigger)."""
+
+    capture_mode: str = "freeze"
+    resume_after_capture: bool = True
+    action: str = "trigger_capture"
+    ignore_case: bool = False
+    cooldown_ms: int = 2000
+    rules: list[SerialRule] = field(default_factory=list)
+
+
+@dataclass
+class SenderConfig:
+    """``[sender]`` and its sub-tables (plan3 §4.4)."""
+
+    device_type: str = "embedded"
+    mode: str = "serial"
+    golden_source: str = "file"
+    golden_file: str = ""
+    sync_header: str = "AA 55 A6 5A"
+    serial: SenderSerialConfig = field(default_factory=SenderSerialConfig)
+    network: SenderNetworkConfig = field(default_factory=SenderNetworkConfig)
+    usb: SenderUsbConfig = field(default_factory=SenderUsbConfig)
+    logs: SenderLogsConfig = field(default_factory=SenderLogsConfig)
+    events: SenderEventsConfig = field(default_factory=SenderEventsConfig)
+
+
+@dataclass
+class ReceiverAcquireConfig:
+    """``[receiver.acquire]``: screen/record acquisition (plan3 §4.4)."""
+
+    interval_ms: int = 500
+    duration_s: int = 10
+    waveform_mode: str = "NORMal"
+    # 0 = fill in DHO924S SDK's highest supported rate at runtime (plan3 §6.1).
+    srate_hz: int = 0
+    points: int = 1000
+    waveform_channels: list[str] = field(default_factory=lambda: ["CHANnel1"])
+    record_screen: bool = False
+
+
+@dataclass
+class ReceiverConfig:
+    """``[receiver]``: the scope control endpoint (plan3 §4.4)."""
+
+    mode: str = "auto"
+    ip: str = ""
+    port: int = 5025
+    vid: int = 0x1AB1
+    pid: int = 0x044C
+    resource: str = ""
+    serial: str = ""
+    timeout_ms: int = 10000
+    acquire: ReceiverAcquireConfig = field(default_factory=ReceiverAcquireConfig)
+    trigger: TriggerConfig = field(default_factory=TriggerConfig)
+
+
+@dataclass
 class Config:
     connection: ConnectionConfig = field(default_factory=ConnectionConfig)
     trigger: TriggerConfig = field(default_factory=TriggerConfig)
@@ -150,14 +268,31 @@ class Config:
     http: HttpConfig = field(default_factory=HttpConfig)
     webui: WebuiConfig = field(default_factory=WebuiConfig)
     serial: SerialConfig = field(default_factory=SerialConfig)
+    sender: SenderConfig = field(default_factory=SenderConfig)
+    receiver: ReceiverConfig = field(default_factory=ReceiverConfig)
 
 
 def _build(cls, data: dict[str, Any], section: str):
-    """Build a dataclass from a dict, ignoring unknown keys but type-checking known ones."""
+    """Build a dataclass from a dict, type-checking known keys."""
     try:
         return cls(**data)
     except TypeError as exc:
         raise ConfigError(f"Invalid keys in [{section}]: {exc}") from exc
+
+
+def _parse_id(value: Any, label: str) -> int:
+    """Accept ``0x1AB1`` strings as well as TOML integers for VID/PID."""
+    try:
+        return int(value, 0) if isinstance(value, str) else int(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{label} must be an integer (e.g. 0x1AB1)") from exc
+
+
+def _choice(value: Any, allowed: tuple[str, ...], label: str) -> str:
+    text = str(value)
+    if text.lower() not in allowed:
+        raise ConfigError(f"{label} must be one of {', '.join(allowed)}, got {text!r}")
+    return text
 
 
 def load_config(path: str | Path) -> Config:
@@ -177,36 +312,152 @@ def load_config(path: str | Path) -> Config:
             raise ConfigError(f"[{name}] must be a table")
         return value
 
-    # Serial rules: array-of-tables with optional nested params table.
+    def sub(parent: dict[str, Any], name: str, label: str) -> dict[str, Any]:
+        value = parent.get(name, {})
+        if not isinstance(value, dict):
+            raise ConfigError(f"[{label}] must be a table")
+        return dict(value)
+
+    def parse_rules(entries: Any, label: str) -> list[SerialRule]:
+        out: list[SerialRule] = []
+        if entries is None:
+            return out
+        if not isinstance(entries, list):
+            raise ConfigError(f"[{label}] must be an array of tables")
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ConfigError(f"[{label}] entries must be tables")
+            for required in ("name", "match", "pattern", "action"):
+                if required not in entry:
+                    raise ConfigError(f"[{label}] missing required field: {required}")
+            out.append(SerialRule(**entry))
+        return out
+
+    # ---- legacy serial section -------------------------------------
     serial_raw = section("serial")
     serial_data = {k: v for k, v in serial_raw.items() if k not in ("rules", "sync")}
-    rules: list[SerialRule] = []
-    for entry in serial_raw.get("rules", []):
-        if not isinstance(entry, dict):
-            raise ConfigError("[serial.rules] entries must be tables")
-        for required in ("name", "match", "pattern", "action"):
-            if required not in entry:
-                raise ConfigError(f"[serial.rules] missing required field: {required}")
-        rules.append(SerialRule(**entry))
-    serial_data["rules"] = rules
-    sync_raw = serial_raw.get("sync", {})
-    if not isinstance(sync_raw, dict):
-        raise ConfigError("[serial.sync] must be a table")
-    serial_data["sync"] = _build(SerialSyncConfig, sync_raw, "serial.sync")
+    legacy_rules = parse_rules(serial_raw.get("rules", []), "serial.rules")
+    serial_data["rules"] = legacy_rules
+    sync_data = sub(serial_raw, "sync", "serial.sync")
+
+    # ---- plan3 [sender] -------------------------------------------
+    sender_raw = section("sender")
+    events_raw = sub(sender_raw, "events", "sender.events")
+    event_default_cooldown = int(events_raw.get("cooldown_ms", 2000))
+    event_entries = events_raw.get("rules") or []
+    event_entries = [
+        {**entry, "cooldown_ms": entry.get("cooldown_ms", event_default_cooldown)}
+        if isinstance(entry, dict) else entry
+        for entry in event_entries
+    ]
+    event_rules = parse_rules(event_entries, "sender.events.rules")
+    if event_rules:
+        serial_data["rules"] = event_rules
+    for key in ("capture_mode", "resume_after_capture"):
+        if key in events_raw:
+            sync_data[key] = events_raw[key]
+    sender_serial_raw = sub(sender_raw, "serial", "sender.serial")
+    # A serial/c CDC endpoint overrides the legacy serial port parameters.
+    for key in ("port", "baudrate", "bytesize", "parity", "stopbits"):
+        if key in sender_serial_raw:
+            serial_data[key] = sender_serial_raw[key]
+
+    sender = SenderConfig(
+        device_type=_choice(sender_raw.get("device_type", "embedded"),
+                            ("embedded", "generator"), "sender.device_type"),
+        mode=_choice(sender_raw.get("mode", "serial"),
+                     ("serial", "network", "usb"), "sender.mode"),
+        golden_source=_choice(sender_raw.get("golden_source", "file"),
+                              ("file", "downlink", "tap"), "sender.golden_source"),
+        golden_file=str(sender_raw.get("golden_file", "")),
+        sync_header=str(sender_raw.get("sync_header", "AA 55 A6 5A")),
+        serial=_build(SenderSerialConfig, sender_serial_raw, "sender.serial"),
+        network=_build(SenderNetworkConfig,
+                       sub(sender_raw, "network", "sender.network"), "sender.network"),
+        usb=_build(SenderUsbConfig, sub(sender_raw, "usb", "sender.usb"), "sender.usb"),
+        logs=_build(SenderLogsConfig, sub(sender_raw, "logs", "sender.logs"), "sender.logs"),
+        events=_build(SenderEventsConfig,
+                      {**events_raw, "rules": event_rules or legacy_rules},
+                      "sender.events"),
+    )
+    _choice(sender.mode, ("serial", "network", "usb"), "sender.mode")
+    _choice(sender.logs.kind, ("text", "vector", "status"), "sender.logs.kind")
+    _choice(sender.usb.interface, ("cdc", "usbtmc", "vendor"), "sender.usb.interface")
+    _choice(sender.network.protocol, ("tcp", "udp"), "sender.network.protocol")
+    _choice(sender.network.framing, ("raw", "line", "length_prefix"),
+            "sender.network.framing")
+    _choice(sender.network.encoding, ("raw", "hex"), "sender.network.encoding")
+    serial_data["sync"] = _build(SerialSyncConfig, sync_data, "serial.sync")
+
+    # ---- plan3 [receiver] -----------------------------------------
+    receiver_raw = section("receiver")
+    conn_data = dict(section("connection"))
+    receiver_conn = {k: v for k, v in receiver_raw.items()
+                     if k not in ("acquire", "trigger")}
+    if receiver_conn:
+        _LOG.info("[receiver] overrides legacy [connection]")
+    conn_data.update(receiver_conn)
+    for key in ("vid", "pid"):
+        if key in conn_data:
+            conn_data[key] = _parse_id(conn_data[key], f"receiver.{key}")
+
+    trigger_data = dict(section("trigger"))
+    receiver_trigger_raw = sub(receiver_raw, "trigger", "receiver.trigger")
+    if receiver_trigger_raw:
+        _LOG.info("[receiver.trigger] overrides legacy [trigger]")
+        if "level_v" in receiver_trigger_raw:
+            receiver_trigger_raw["level"] = receiver_trigger_raw.pop("level_v")
+        trigger_data.update(receiver_trigger_raw)
+
+    record_data = dict(section("record_screen"))
+    acquire_raw = sub(receiver_raw, "acquire", "receiver.acquire")
+    if acquire_raw:
+        _LOG.info("[receiver.acquire] overrides legacy [record_screen]")
+        legacy_names = {f.name for f in fields(RecordScreenConfig)}
+        legacy_acquire = {}
+        for key, value in acquire_raw.items():
+            legacy_key = "waveform_points" if key == "points" else key
+            if legacy_key in legacy_names:
+                legacy_acquire[legacy_key] = value
+        record_data.update(legacy_acquire)
+    for key in ("vid", "pid"):
+        if key in receiver_conn:
+            receiver_conn[key] = conn_data[key]
+
+    trigger = _build(TriggerConfig, trigger_data, "trigger")
+    receiver = ReceiverConfig(
+        **{**receiver_conn,
+           "acquire": _build(ReceiverAcquireConfig, acquire_raw, "receiver.acquire"),
+           "trigger": trigger},
+    )
+    # Fill missing receiver keys (e.g. resource/serial) from the legacy section
+    # for callers that read cfg.receiver directly.
+    for f in fields(ReceiverConfig):
+        if f.name in ("acquire", "trigger") or f.name in receiver_conn:
+            continue
+        if f.name in conn_data:
+            setattr(receiver, f.name, conn_data[f.name])
+    # ``lan`` / ``socket`` are legacy aliases still used by old config.toml.
+    _choice(receiver.mode, ("auto", "usb", "vxi11", "lan_socket", "lan", "socket"),
+            "receiver.mode")
+    _choice(receiver.acquire.waveform_mode, ("normal", "raw"),
+            "receiver.acquire.waveform_mode")
 
     storage = _build(StorageConfig, section("storage"), "storage")
     if storage.format.lower() not in ("csv", "json", "tsv"):
         raise ConfigError(f"[storage] format must be csv, json or tsv, got {storage.format!r}")
 
     return Config(
-        connection=_build(ConnectionConfig, section("connection"), "connection"),
-        trigger=_build(TriggerConfig, section("trigger"), "trigger"),
+        connection=_build(ConnectionConfig, conn_data, "connection"),
+        trigger=trigger,
         capture=_build(CaptureConfig, section("capture"), "capture"),
-        record_screen=_build(RecordScreenConfig, section("record_screen"), "record_screen"),
+        record_screen=_build(RecordScreenConfig, record_data, "record_screen"),
         record_waveform=_build(RecordWaveformConfig, section("record_waveform"), "record_waveform"),
         waveform=_build(WaveformConfig, section("waveform"), "waveform"),
         storage=storage,
         http=_build(HttpConfig, section("http"), "http"),
         webui=_build(WebuiConfig, section("webui"), "webui"),
         serial=_build(SerialConfig, serial_data, "serial"),
+        sender=sender,
+        receiver=receiver,
     )
