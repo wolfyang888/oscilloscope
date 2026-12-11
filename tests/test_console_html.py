@@ -118,3 +118,17 @@ def test_serial_rules_use_global_action_case_and_cooldown():
         assert control in collect, f"collectRules ignores {control}"
     assert "rAction" not in collect
     assert "rCase" not in collect
+
+
+def test_replay_draws_polyline_not_zero_length_segments():
+    """Replay must join columns into a polyline.
+
+    A 999-sample frame on a ~1030px canvas puts at most one sample per column,
+    so the old per-column ``moveTo(x,y);lineTo(x,y)`` painted zero-length
+    segments and the canvas looked empty even though the CSV was complete.
+    """
+    from dho_capture.server import CONSOLE_HTML
+
+    assert "const per=vv.length/cv.width;" in CONSOLE_HTML
+    assert "cx.lineTo(x+0.5,y(mn))" in CONSOLE_HTML
+    assert "cx.moveTo(x+0.5,y(mn));cx.lineTo(x+0.5,y(mx))" not in CONSOLE_HTML

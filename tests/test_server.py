@@ -574,3 +574,143 @@ def test_console_renders_low_point_snapshots_and_marks_selection():
     assert "minSpan=(hi-lo)/h" in CONSOLE_HTML
     assert "if(mx-mn<minSpan)mx=mn+minSpan" in CONSOLE_HTML
     assert "加载波形失败" in CONSOLE_HTML
+
+
+# ----- USB watchdog: revive a device that went silent mid-transfer -------
+
+def _usb_service(monkeypatch, tmp_path, **conn):
+    """USB-mode service whose device_clear/force_close_all never touch hardware."""
+    import dho_capture.usb_transport as usb_mod
+
+    calls = {"clear": 0, "free": 0, "scopes": []}
+
+    def factory():
+        scope = FakeScope()
+        calls["scopes"].append(scope)
+        return scope, "USB::1AB1::044C::::INSTR"
+
+    def fake_clear(vid=0, pid=0, timeout_ms=0):
+        calls["clear"] += 1
+        return True
+
+    def fake_free():
+        calls["free"] += 1
+        return 0
+
+    monkeypatch.setattr(usb_mod.UsbTmcTransport, "device_clear", staticmethod(fake_clear))
+    monkeypatch.setattr(usb_mod.UsbTmcTransport, "force_close_all", staticmethod(fake_free))
+
+    config = Config(
+        http=HttpConfig(output_root=str(tmp_path)),
+        storage=StorageConfig(waveform_dir=str(tmp_path / "w")),
+    )
+    config.connection.mode = conn.get("mode", "usb")
+    service = ScopeService(factory, config)
+    service.connect()
+    return service, calls
+
+
+def test_recover_revives_usb_session_after_timeout(monkeypatch, tmp_path):
+    service, calls = _usb_service(monkeypatch, tmp_path)
+    before = service.transport
+
+    assert service.recover_if_wedged(ScopeTimeoutError("Timeout while waiting for USB TMC response")) is True
+
+    assert calls["clear"] == 1          # USBTMC CLEAR ran on a throwaway handle
+    assert calls["free"] == 1           # orphaned handles were reclaimed
+    assert service.transport is not before
+    assert service.state.connected is True
+    assert service._recover_count == 1
+
+
+def test_recover_skips_unrelated_errors(monkeypatch, tmp_path):
+    service, calls = _usb_service(monkeypatch, tmp_path)
+    assert service.recover_if_wedged(DhoCaptureError("bad parameter")) is False
+    assert calls["clear"] == 0
+    assert service.state.connected is True
+
+
+def test_recover_is_disabled_for_lan_sessions(monkeypatch, tmp_path):
+    service, calls = _usb_service(monkeypatch, tmp_path, mode="lan")
+    assert service.recover_if_wedged(ScopeTimeoutError("Timeout while waiting for USB TMC response")) is False
+    assert calls["clear"] == 0
+
+
+def test_recover_respects_cooldown(monkeypatch, tmp_path):
+    service, calls = _usb_service(monkeypatch, tmp_path)
+    exc = ScopeTimeoutError("Timeout while waiting for USB TMC response")
+    assert service.recover_if_wedged(exc) is True
+    # Second timeout immediately after: no second CLEAR, still reports failure
+    # so the caller surfaces the error instead of hiding a sick device.
+    assert service.recover_if_wedged(exc) is False
+    assert calls["clear"] == 1
+
+
+# ----- USB watchdog: revive a device that went silent mid-transfer -------
+
+def _usb_service(monkeypatch, tmp_path, **conn):
+    """USB-mode service whose device_clear/force_close_all never touch hardware."""
+    import dho_capture.usb_transport as usb_mod
+
+    calls = {"clear": 0, "free": 0, "scopes": []}
+
+    def factory():
+        scope = FakeScope()
+        calls["scopes"].append(scope)
+        return scope, "USB::1AB1::044C::::INSTR"
+
+    def fake_clear(vid=0, pid=0, timeout_ms=0):
+        calls["clear"] += 1
+        return True
+
+    def fake_free():
+        calls["free"] += 1
+        return 0
+
+    monkeypatch.setattr(usb_mod.UsbTmcTransport, "device_clear", staticmethod(fake_clear))
+    monkeypatch.setattr(usb_mod.UsbTmcTransport, "force_close_all", staticmethod(fake_free))
+
+    config = Config(
+        http=HttpConfig(output_root=str(tmp_path)),
+        storage=StorageConfig(waveform_dir=str(tmp_path / "w")),
+    )
+    config.connection.mode = conn.get("mode", "usb")
+    service = ScopeService(factory, config)
+    service.connect()
+    return service, calls
+
+
+def test_recover_revives_usb_session_after_timeout(monkeypatch, tmp_path):
+    service, calls = _usb_service(monkeypatch, tmp_path)
+    before = service.transport
+
+    assert service.recover_if_wedged(ScopeTimeoutError("Timeout while waiting for USB TMC response")) is True
+
+    assert calls["clear"] == 1          # USBTMC CLEAR ran on a throwaway handle
+    assert calls["free"] == 1           # orphaned handles were reclaimed
+    assert service.transport is not before
+    assert service.state.connected is True
+    assert service._recover_count == 1
+
+
+def test_recover_skips_unrelated_errors(monkeypatch, tmp_path):
+    service, calls = _usb_service(monkeypatch, tmp_path)
+    assert service.recover_if_wedged(DhoCaptureError("bad parameter")) is False
+    assert calls["clear"] == 0
+    assert service.state.connected is True
+
+
+def test_recover_is_disabled_for_lan_sessions(monkeypatch, tmp_path):
+    service, calls = _usb_service(monkeypatch, tmp_path, mode="lan")
+    assert service.recover_if_wedged(ScopeTimeoutError("Timeout while waiting for USB TMC response")) is False
+    assert calls["clear"] == 0
+
+
+def test_recover_respects_cooldown(monkeypatch, tmp_path):
+    service, calls = _usb_service(monkeypatch, tmp_path)
+    exc = ScopeTimeoutError("Timeout while waiting for USB TMC response")
+    assert service.recover_if_wedged(exc) is True
+    # Second timeout immediately after: no second CLEAR, still reports failure
+    # so the caller surfaces the error instead of hiding a sick device.
+    assert service.recover_if_wedged(exc) is False
+    assert calls["clear"] == 1

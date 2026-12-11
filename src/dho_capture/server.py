@@ -159,9 +159,14 @@ def _is_stale_usb_response(exc: BaseException) -> bool:
     device, so the next session reads that orphan message first and sees a bogus
     MsgID / bTag; and right after a device CLEAR the first query is often
     dropped.  Both are cured by asking once more, so retry before failing.
+
+    A wedged DHO924S looks the same from here: the interface still opens, but
+    Bulk-OUT or Bulk-IN simply never completes, so every transfer times out.
+    Those timeouts are recoverable with :meth:`ScopeService.recover_if_wedged`,
+    which is why they count as "stale" rather than fatal.
     """
     text = f"{type(exc).__name__}: {exc}"
-    return any(
+    return isinstance(exc, ScopeTimeoutError) or any(
         marker in text
         for marker in ("Unexpected USBTMC response", "Truncated USBTMC",
                        "bTag inverse mismatch",
@@ -216,6 +221,10 @@ class ScopeService:
         self.job = RecordingJob()
         self.trigger_cfg = config.trigger
         self.waveform_mode = config.record_screen.waveform_mode
+        # Timestamp of the last watchdog revival, so a device that keeps dying
+        # cannot make every request pay for a CLEAR + reconnect cycle.
+        self._last_recover = 0.0
+        self._recover_count = 0
 
     # ----- lifecycle --------------------------------------------------
     def _release_handles(self, transport: Any | None) -> int:
@@ -243,6 +252,34 @@ class ScopeService:
             return _Usb.device_clear(conn.vid, conn.pid)
         except Exception:  # noqa: BLE001
             return False
+
+    def recover_if_wedged(self, exc: BaseException, *, cooldown: float = 5.0) -> bool:
+        """Revive a USB instrument that went silent in the middle of a transfer.
+
+        A broken binary read (screen preview is the usual victim) leaves this
+        firmware accepting writes but never answering again; every later query
+        then times out.  Dropping the handle and running the USBTMC CLEAR on a
+        throwaway one brings it back, so do that instead of staying dead until
+        somebody power-cycles the scope.  ``cooldown`` keeps a permanently sick
+        device from paying a CLEAR on every single request.
+        """
+        if self.config.connection.mode not in ("usb", "auto"):
+            return False
+        if not _is_stale_usb_response(exc):
+            return False
+        now = time.monotonic()
+        if now - self._last_recover < cooldown:
+            return False
+        self._last_recover = now
+        print(f"[usb] 设备无响应（{type(exc).__name__}），执行自愈：清管道 + 重连", flush=True)
+        self.close()
+        self._release_handles(None)
+        cleared = self._revive_usb()
+        print(f"[usb] 设备清除{'成功' if cleared else '失败'}", flush=True)
+        ok = self.connect()
+        if ok:
+            self._recover_count += 1
+        return ok
 
     def connect(self, required: bool = False) -> bool:
         with self.lock:
@@ -446,6 +483,7 @@ class ScopeService:
                 "holder_hint": "",
                 "usable_here": True,
                 "live_channels": 1,
+                "recover_count": self._recover_count,
                 "note": "接口由本服务正常持有（连接正在使用中），无需处理。",
             }
         entries = UsbTmcTransport.diagnose(vid=conn.vid, pid=conn.pid)
@@ -474,6 +512,7 @@ class ScopeService:
                  if blocked and not leaked else "")
             ),
             "usable_here": bool(open_here),
+            "recover_count": self._recover_count,
         }
 
     def reset_usb(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1822,7 +1861,10 @@ function openReplay(){
  const meta=s.errors&&s.errors.length?('错误: '+s.errors.join('; ')):
   (s.stopped_early?'提前停止 · ':'')+'间隔 '+s.interval_ms+'ms · 时长 '+s.duration_s+'s · 格式 '+s.format;
  document.getElementById('replayMeta').textContent=meta;
- out('replayOut','已加载 '+RPLAY.frames.length+' 帧，点「▶ 播放」或「下一帧」查看；关闭后可重新选择会话。');
+ const shots=RPLAY.frames.filter(f=>!!f.file).length;
+ out('replayOut','已加载 '+RPLAY.frames.length+' 帧（含截图 '+shots+' 帧'+
+  (shots?'':'，本会话录制时未勾选截图，只回放波形')+
+  '），点「▶ 播放」或「下一帧」查看；关闭后可重新选择会话。');
  showReplayFrame();
 }
 // Parse a recorded waveform CSV (meta comments + index,time_s,voltage_v).
@@ -1856,15 +1898,22 @@ async function drawReplayWave(waveRefs,seq){
  for(let g=1;g<8;g++){const gy=Math.round(cv.height*g/8)+0.5;cx.beginPath();cx.moveTo(0,gy);cx.lineTo(cv.width,gy);cx.stroke();}
  series.forEach((s,si)=>{
   const vv=s.voltages;cx.strokeStyle=colorOf(s.channel,si);cx.lineWidth=1.1;cx.beginPath();
-  const step=Math.max(1,Math.floor(vv.length/cv.width));
+  // One or two samples can land in a column.  Drawing a 0-length segment per
+  // column (moveTo+lineTo at the same x/y) renders nothing at all, which is
+  // why an otherwise good recording looked like an empty canvas; join the
+  // columns into one polyline instead and keep the min/max spike envelope.
+  const per=vv.length/cv.width;
+  let started=false;
   for(let x=0;x<cv.width;x++){
-   const i0=Math.floor(x/cv.width*vv.length),i1=Math.min(vv.length,Math.floor((x+1)/cv.width*vv.length));
+   const i0=Math.min(vv.length-1,Math.floor(x*per));
+   const i1=Math.min(vv.length,Math.max(i0+1,Math.floor((x+1)*per)));
    let mn=Infinity,mx=-Infinity;
-   for(let i=i0;i<i1;i+=step){if(vv[i]<mn)mn=vv[i];if(vv[i]>mx)mx=vv[i];}
+   for(let i=i0;i<i1;i++){const v=vv[i];if(!isFinite(v))continue;if(v<mn)mn=v;if(v>mx)mx=v;}
    if(mn===Infinity)continue;
-   cx.moveTo(x+0.5,y(mn));cx.lineTo(x+0.5,y(mx));
+   if(!started){cx.moveTo(x+0.5,y(mn));started=true;}else{cx.lineTo(x+0.5,y(mn));}
+   if(mx-mn>1e-12)cx.lineTo(x+0.5,y(mx));
   }
-  cx.stroke();cx.fillStyle=colorOf(s.channel,si);cx.font='12px sans-serif';
+  if(started)cx.stroke();cx.fillStyle=colorOf(s.channel,si);cx.font='12px sans-serif';
   cx.fillText(s.channel.replace('CHANnel','CH'),12,18+si*16);
  });
  cx.fillStyle='#8b949e';cx.font='11px ui-monospace,monospace';
@@ -2006,7 +2055,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json(401, {"ok": False, "error": "Unauthorized"})
             return
         try:
-            result = fn()
+            try:
+                result = fn()
+            except DhoCaptureError as exc:
+                # A USB session that went silent mid-transfer is recoverable:
+                # revive the instrument and replay the request once on the
+                # fresh session, so the UI does not need a manual reset.
+                if not self.service.recover_if_wedged(exc):
+                    raise
+                result = fn()
             if isinstance(result, dict):
                 self._json(200, result)
         except ScopeNotConnectedError as exc:

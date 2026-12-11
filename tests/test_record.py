@@ -215,3 +215,38 @@ def test_waveform_state_reads_all_fields():
     assert state.frame_max == 30
     assert state.operate == "STOP"
     assert state.enabled is False
+
+
+def test_record_screen_keeps_waveform_when_screenshot_fails(tmp_path):
+    """A timed-out PNG read must not throw away the frame's samples.
+
+    On USB the screen grab is the first transfer to stall, while the waveform
+    read still works.  Recording has to keep the CSVs and just note the error.
+    """
+    from dho_capture.errors import ScopeTimeoutError
+
+    class ShotFailsScope(FakeScope):
+        def query_binary(self, cmd: str) -> bytes:
+            # Only the screen grab fails; waveform blocks still come back.
+            if "DISPlay" in cmd:
+                raise ScopeTimeoutError("Timeout while waiting for binary block (got b'')")
+            return super().query_binary(cmd)
+
+    scope = ShotFailsScope()
+    session = tmp_path / "s_shotfail"
+    result = record_screen(
+        scope,
+        session,
+        interval_ms=10,
+        duration_s=2.0,
+        fmt="PNG",
+        max_frames=2,
+        waveform_channels=["CHANnel1"],
+        waveform_points=64,
+    )
+    data = json.loads((session / "session.json").read_text(encoding="utf-8"))
+    assert result.frame_count == 2
+    assert all(f["file"] is None for f in data["frames"])
+    assert all(f["waveforms"] for f in data["frames"])
+    assert any("screen" in e for e in data["errors"])
+    assert sorted(p.name for p in (session / "waveforms").glob("*.csv"))

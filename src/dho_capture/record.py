@@ -160,7 +160,21 @@ def record_screen(
                     else:
                         transport.write(":STOP")
                 try:
-                    payload = capture_image(transport, fmt) if capture_screen else b""
+                    # A failed screenshot must not cost us the waveform data:
+                    # on USB the PNG read is the first thing to time out when
+                    # the bulk pipe stalls, and the samples are still readable.
+                    if capture_screen:
+                        try:
+                            payload = capture_image(transport, fmt)
+                        except Exception as exc:  # noqa: BLE001
+                            errors.append(f"frame {seq} screen: {type(exc).__name__}: {exc}")
+                            payload = b""
+                            capture_screen_frame = False
+                        else:
+                            capture_screen_frame = True
+                    else:
+                        payload = b""
+                        capture_screen_frame = True
                     # Read waveform samples in the same exclusive device window as
                     # the screenshot. A failure here must not discard the screenshot.
                     for channel in wave_channels:
@@ -190,7 +204,7 @@ def record_screen(
                             trigger.run()
                         else:
                             transport.write(":RUN")
-            name = _frame_name(seq, fmt) if capture_screen else None
+            name = _frame_name(seq, fmt) if capture_screen and capture_screen_frame else None
             if name is not None:
                 (out / name).write_bytes(payload)
             entry = {
