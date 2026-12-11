@@ -16,6 +16,10 @@ from typing import Any, Sequence
 
 from .capture_raw import capture_raw
 from .uart_replay import ByteRecord, bus_events_to_records, decode_uart_records
+from .decoder_api import (
+    CAP_BYTE_COMPARE, CAP_SCOPE_BUS, DecoderResult,
+    get_decoder as _get_decoder, DEFAULT_REGISTRY,
+)
 
 
 @dataclass(frozen=True)
@@ -231,10 +235,19 @@ def run_consistency(
     parity: str = "N", alignment: str = "sync",
     bus_events: Sequence[ByteRecord] | None = None,
     golden_path: Path | None = None,
+    decoder: str = "uart", decoder_params: dict[str, Any] | None = None,
+    registry: Any = None,
 ) -> dict[str, Any]:
-    """One command path: capture -> dual decode -> compare -> report."""
-    from .bus_decode import configure_rs232, query_bus_table
+    """One command path: capture -> decoder engines -> compare -> report.
+
+    ``decoder`` selects a registered ``WaveformDecoder`` (default ``uart`` so
+    legacy callers are unchanged).  The decoder decides how logic levels and
+    the scope BUS table become frames; this module keeps the alignment, strict
+    comparison and report structure protocol-agnostic (plan3 §6.9).
+    """
+    from .bus_decode import query_bus_table
     from .consistency_report import write_report, write_result
+    from .decoder_api import validate_params_against_schema
 
     session_dir = Path(output_dir)
     capture = capture_raw(
@@ -242,33 +255,47 @@ def run_consistency(
         points=points, output_dir=session_dir,
     )
 
-    # Engine S: the scope's built-in RS232 decoder, or injected records in tests.
-    if bus_events is not None:
-        engine_s = list(bus_events)
-        engine_s_status = "injected"
-    elif bus > 0:
-        configure_rs232(
-            transport, bus=bus, channel=channel, baudrate=baudrate,
-            threshold_v=capture.logic_params.threshold_v,
-            data_bits=data_bits, stop_bits=stop_bits, parity=parity,
-        )
-        events = query_bus_table(transport, bus)
-        engine_s = bus_events_to_records(events, baudrate=baudrate)
-        engine_s_status = "ok" if engine_s else "empty"
-    else:
-        engine_s = []
-        engine_s_status = "skipped"
+    dec = (registry or DEFAULT_REGISTRY).get(decoder)
+    caps = dec.capabilities()
+    # Merge legacy CLI flags into the decoder's own parameter schema. Explicit
+    # decoder_params win; the legacy keys keep their old behaviour.
+    supplied = {
+        "baudrate": baudrate, "data_bits": data_bits, "stop_bits": stop_bits,
+        "parity": parity, "channel": channel, "bus": bus,
+        "threshold_v": capture.logic_params.threshold_v,
+        **(decoder_params or {}),
+    }
+    params = validate_params_against_schema(dec.params_schema(), supplied)
 
-    # Engine R: self-decoded logic levels derived from the same RAW samples.
     wf = capture.waveform
     t0 = wf.times_s[0] if wf.times_s else 0.0
     dt = wf.preamble.xincrement
-    engine_r = decode_uart_records(
-        capture.levels, t0, dt, baudrate, 0.5,
-        data_bits=data_bits, stop_bits=stop_bits, parity=parity,
-    )
+
+    # Engine R: decode the logic levels derived from the same RAW samples.
+    r_result = dec.decode_logic(capture.levels, t0, dt, params)
+    engine_r = [f.to_byte_record() for f in r_result.frames]
+
+    # Engine S: optional scope firmware decoder, or injected records in tests.
+    if bus_events is not None:
+        engine_s = list(bus_events)
+        engine_s_status = "injected"
+    elif CAP_SCOPE_BUS in caps and params.get("bus", 0) > 0:
+        try:
+            dec.configure_scope(transport, params)
+            s_raw = query_bus_table(transport, params.get("bus", 1))
+            s_result = dec.parse_bus_table(s_raw, params)
+            engine_s = [f.to_byte_record() for f in s_result.frames]
+            engine_s_status = "ok" if engine_s else "empty"
+        except Exception as exc:  # noqa: BLE001 - engine S is optional
+            engine_s = []
+            engine_s_status = f"skipped: {type(exc).__name__}: {exc}"
+    else:
+        engine_s = []
+        engine_s_status = "skipped: 解析器不支持 scope_bus 能力"
+
     agree, disagreement = decode_engines_agree(engine_r, engine_s) if engine_s else (True, "")
-    if capture.ok and agree:
+    can_compare = CAP_BYTE_COMPARE in caps
+    if capture.ok and agree and can_compare:
         compared = compare_bytes(
             a1, engine_r, sync_header=sync_header, alignment=alignment,
             capture_complete=capture.ok,
@@ -279,12 +306,18 @@ def run_consistency(
         reasons = list(capture.reasons)
         if not agree:
             reasons.append(disagreement)
+        if not can_compare:
+            reasons.append("该协议未提供规范化 A11（byte_compare 能力未声明）")
+        if r_result.errors:
+            reasons.extend(r_result.errors)
         compared.reason = "；".join(reasons) or "采集条件不满足"
         verdict, reason = compared.verdict, compared.reason
 
+    # Legacy field names/values are preserved byte-for-byte; the decoder block
+    # is additive so old result.json consumers keep working (plan3 §6.9.2).
     result: dict[str, Any] = {
         "ok": True,
-        "protocol": "uart",
+        "protocol": decoder,
         "session": session_dir.name,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "verdict": verdict,
@@ -294,7 +327,8 @@ def run_consistency(
             "params": {"baudrate": baudrate, "data_bits": data_bits,
                        "stop_bits": stop_bits, "parity": parity},
             "engine_s": {"status": engine_s_status, "bytes": len(engine_s)},
-            "engine_r": {"status": "ok", "bytes": len(engine_r)},
+            "engine_r": {"status": "ok" if not r_result.errors else "error",
+                         "bytes": len(engine_r)},
             "engines_agree": agree,
             "disagreement": disagreement,
         },
@@ -302,6 +336,17 @@ def run_consistency(
         "sha256": {
             "golden": _sha256(golden_path),
             "waveform": _sha256(capture.waveform_path),
+        },
+        "decoder": {
+            "name": dec.name, "version": dec.version,
+            "description": dec.description,
+            "source": (registry or DEFAULT_REGISTRY).source_of(dec.name),
+            "capabilities": sorted(caps),
+            "params": params,
+            "frames": [f.as_dict() for f in r_result.frames],
+            "annotations": [a.as_dict() for a in dec.annotations(r_result)],
+            "warnings": list(r_result.warnings),
+            "errors": list(r_result.errors),
         },
     }
     write_result(session_dir, result)

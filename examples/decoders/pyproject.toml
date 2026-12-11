@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dho-capture-modbus-decoder"
+version = "1.0.0"
+description = "Modbus RTU over UART decoder plugin for DHO924S Remote Capture"
+requires-python = ">=3.10"
+
+[project.entry-points."dho_capture.decoders"]
+modbus_rtu = "modbus_rtu:create_decoder"
+sigrok_bridge = "sigrok_bridge:create_decoder"

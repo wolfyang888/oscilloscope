@@ -1,0 +1,5 @@
+[decoder]
+name = "sigrok_bridge"
+module = "sigrok_bridge"
+factory = "create_decoder"
+enabled = true

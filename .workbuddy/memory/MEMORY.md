@@ -15,6 +15,7 @@
 - 项目测试命令：`cd D:/work/code/gitee/oscilloscope && /d/python/python -m pytest -q`
 - CLI 运行：`PYTHONPATH=src /d/python/python -m dho_capture ...`
 - 修改 `src/dho_capture/server.py` 后重启控制台前，先删 `src/dho_capture/__pycache__/server.cpython-312.pyc` 或用 `python -B` 启动；实测出现过 pyc 未失效导致页面仍返回旧 HTML。
+- **`-B` 只阻止写 pyc，仍会读已存在的 pyc**：新增接口后若页面/API 仍是旧的，必须杀掉全部 `dho_capture serve` 进程（可能残留多个），再删 `__pycache__` 内 server/consistency/config 等 pyc 后用 `-B` 重启。仅重启不够。
 
 ## 项目状态
 
@@ -22,6 +23,7 @@
 - 已完成：阶段 1/2（项目骨架、配置模型、PyVISA 传输层）、阶段 3 部分（零依赖 LAN Socket 通道 + 截图 CLI）、阶段 2 补充（零依赖原生 USB TMC 通道：WinUSB ctypes + USBTMC 协议）。
 - Git 历史：`c759eac first commit`（用户原有，含 readme.txt）→ `31ab269` → `361230a` → `33b5175`；USB 支持改动尚未提交。
 - 策略：LAN Socket 与 Windows 原生 USB TMC（WinUSB）为零依赖路径；pyVISA 为可选后端（VXI-11 / NI-VISA 场景），`auto` 优先原生 USB → PyVISA → LAN Socket。USB 需 WinUSB 驱动（Zadig）。
+- 一致性验证见 `doc/plan3.md`（v3.3）。P0 步骤 8 已完成：第三方协议解析器插件体系（`decoder_api.py` 注册表 + `uart_decoder.py` 内置适配 + `decoder_service.py` 离线解析 + `examples/decoders/modbus_rtu.py` 示例）。主流程只认 `WaveformDecoder`，UART 只是第一个实现；`consistency.run_consistency()` 的旧字段逐字段不变，新增 `decoder{}` 段。当前全量 **263 passed**，分支 v2.0。
 
 ## 约定：每个修复都要进 Bug 列表
 

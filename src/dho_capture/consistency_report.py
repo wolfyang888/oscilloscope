@@ -53,6 +53,36 @@ def render_report(result: dict[str, Any]) -> str:
         + "</tbody></table>"
         if rows else "<p>无差异。</p>"
     )
+    decoder = result.get("decoder") or {}
+    frame_rows = []
+    for frame in decoder.get("frames", []) or []:
+        frame_rows.append(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+                html.escape(str(frame.get("index", ""))),
+                html.escape(str(frame.get("kind", ""))),
+                html.escape(str(frame.get("start_s", ""))),
+                html.escape(str(frame.get("end_s", ""))),
+                html.escape(str(frame.get("value", ""))),
+                html.escape(str(frame.get("status", ""))),
+                html.escape(str(len(frame.get("children", [])))),
+            )
+        )
+    frame_table = (
+        "<table><thead><tr><th>序号</th><th>类型</th><th>起始 (s)</th><th>结束 (s)</th>"
+        "<th>值</th><th>状态</th><th>子帧</th></tr></thead><tbody>"
+        + "".join(frame_rows[:200])
+        + "</tbody></table>" if frame_rows else "<p>无帧数据（旧报告或无解析器结果）。</p>"
+    )
+    decoder_meta = {
+        "name": decoder.get("name", ""), "version": decoder.get("version", ""),
+        "source": decoder.get("source", ""),
+        "capabilities": decoder.get("capabilities", []),
+        "params": decoder.get("params", {}),
+        "frame_count": len(decoder.get("frames", []) or []),
+        "warnings": decoder.get("warnings", []),
+        "errors": decoder.get("errors", []),
+    }
+    annotations = decoder.get("annotations", []) or []
     template = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <title>一致性验证报告</title><style>
 body{font-family:system-ui,"Segoe UI",sans-serif;margin:24px;color:#e6edf3;background:#0f1419;line-height:1.6}
@@ -64,6 +94,9 @@ table{border-collapse:collapse;width:100%}td,th{border:1px solid #30363d;padding
 <h1>一致性验证报告 — <span class="__CLS__">__VERDICT__</span></h1>
 <p>__REASON__</p>
 <h2>采集参数</h2><pre>__CAPTURE__</pre>
+<h2>协议解析（解析器 / 版本 / 参数 / 帧）</h2><pre>__DECODER_META__</pre>
+__FRAME_TABLE__
+<h2>波形标注</h2><pre>__ANNOTATIONS__</pre>
 <h2>解码与双引擎</h2><pre>__DECODE__</pre>
 <h2>比对结果</h2><pre>__STATS__</pre>__TABLE__
 <h2>文件哈希</h2><pre>__HASHES__</pre>
@@ -75,6 +108,11 @@ table{border-collapse:collapse;width:100%}td,th{border:1px solid #30363d;padding
             .replace("__VERDICT__", html.escape(verdict))
             .replace("__REASON__", html.escape(reason))
             .replace("__CAPTURE__", html.escape(json.dumps(capture, ensure_ascii=False, indent=2)))
+            .replace("__DECODER_META__", html.escape(
+                json.dumps(decoder_meta, ensure_ascii=False, indent=2)))
+            .replace("__FRAME_TABLE__", frame_table)
+            .replace("__ANNOTATIONS__", html.escape(
+                json.dumps(annotations[:200], ensure_ascii=False, indent=2)))
             .replace("__DECODE__", html.escape(json.dumps(decode, ensure_ascii=False, indent=2)))
             .replace("__STATS__", html.escape(json.dumps(
                 {k: v for k, v in compare.items() if k != "differences"},

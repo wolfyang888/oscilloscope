@@ -134,7 +134,11 @@ def build_parser() -> argparse.ArgumentParser:
     cs = sub.add_parser("consistency", help="RAW capture -> dual decode -> byte comparison")
     cs_sub = cs.add_subparsers(dest="consistency_action", required=True)
     cs_run = cs_sub.add_parser("run", help="Run a full consistency verification")
-    cs_run.add_argument("--protocol", default="uart", choices=["uart"])
+    cs_run.add_argument("--protocol", default="", choices=["uart", ""],
+                        help="Legacy alias for --decoder uart")
+    cs_run.add_argument("--decoder", default="", help="Registered decoder name (default: uart)")
+    cs_run.add_argument("--decoder-param", action="append", default=[], metavar="KEY=VALUE",
+                        help="Decoder-specific parameter; repeatable")
     cs_run.add_argument("--channel", default="CHANnel1")
     cs_run.add_argument("--baudrate", type=int, default=115200)
     cs_run.add_argument("--golden", required=True, help="A1 vector file (hex/bin/ascii)")
@@ -682,6 +686,7 @@ def _run_consistency_command(args: argparse.Namespace) -> int:
     """plan3 step 4: consistency run / report subcommands."""
     from .consistency import run_consistency
     from .consistency_report import load_result, write_report
+    from .decoder_api import build_registry
     from .golden import load_golden, parse_sync_header
 
     config = _prepare_config(args)
@@ -703,6 +708,17 @@ def _run_consistency_command(args: argparse.Namespace) -> int:
     a1 = load_golden(args.golden, fmt=args.golden_format)
     session = args.session or time.strftime("session_%Y%m%d_%H%M%S")
     session_dir = root / session
+    # v3.3: explicit --decoder wins; --protocol uart is a legacy alias.
+    decoder_name = args.decoder or args.protocol or config.decode.decoder or "uart"
+    decoder_params: dict[str, object] = {}
+    for item in getattr(args, "decoder_param", []) or []:
+        if "=" not in item:
+            print(f"invalid --decoder-param {item!r}, expected KEY=VALUE", file=sys.stderr)
+            return 1
+        key, value = item.split("=", 1)
+        decoder_params[key.strip()] = value.strip()
+    decoder_params.update(config.decode.params or {})
+    registry = build_registry(config)
     transport, desc = make_transport(config)
     try:
         transport.connect(desc)
@@ -711,7 +727,8 @@ def _run_consistency_command(args: argparse.Namespace) -> int:
             bus=args.bus, sync_header=parse_sync_header(args.sync_header),
             points=args.points or None, output_dir=session_dir,
             parity=args.parity, alignment=args.alignment,
-            golden_path=Path(args.golden),
+            golden_path=Path(args.golden), decoder=decoder_name,
+            decoder_params=decoder_params, registry=registry,
         )
     finally:
         transport.close()

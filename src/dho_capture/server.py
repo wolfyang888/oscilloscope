@@ -24,6 +24,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .config import Config
+from .decoder_service import DecoderService
 from .errors import DhoCaptureError, ScopeNotConnectedError, ScopeTimeoutError
 from .models import TriggerConfig
 from .record import (
@@ -215,6 +216,7 @@ class ScopeService:
 
         self.factory = metered_factory
         self.config = config
+        self.decoder_service = DecoderService(config)
         self.lock = threading.RLock()
         self.transport: Any | None = None
         self.state = ServiceState(started_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
@@ -1369,6 +1371,15 @@ CONSOLE_HTML = """<!doctype html>
  .bar select{width:auto;padding:5px}
  .secTitle{font-size:11px;color:#7ee787;margin:14px 0 4px;padding-bottom:4px;border-bottom:1px solid #30363d;font-weight:600}
  .hide{display:none!important}
+ .decodeParamsGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+ .decodeParamsGrid label{margin:0;white-space:nowrap;font-size:11px}
+ .decodeParamsGrid input,.decodeParamsGrid select{min-width:0;font-size:11px;padding:5px}
+ table.frameTable{border-collapse:collapse;width:100%;font-family:ui-monospace,Consolas,monospace;font-size:11px;margin-top:8px}
+ .frameTable td,.frameTable th{border:1px solid #30363d;padding:3px 5px;text-align:left;white-space:nowrap}
+ .frameTable tbody tr{cursor:pointer}.frameTable tbody tr:hover{background:#1f6feb33}
+ .frameTable tr.err{color:#f85149}.frameTable tr.sel{background:#1f6feb55}
+ .annLegend{display:flex;gap:10px;flex-wrap:wrap;font-size:10px;color:#8b949e;margin-top:4px}
+ .annLegend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:3px;vertical-align:middle}
 </style></head><body>
 <header><span class="dot" id="dot"></span><h1>DHO924S 控制台</h1>
 <button class="headerBtn primary" onclick="openRemoteControl()" title="打开示波器内置 Web Control 远程桌面">远程控制</button>
@@ -1434,6 +1445,24 @@ CONSOLE_HTML = """<!doctype html>
     <div class="row"><label>历史会话（含快照与录屏会话的波形；选中即叠加该会话全部通道，顶部通道框可再筛选）</label><select id="sessionSel" onchange="loadSession()"><option value="">— 加载中 —</option></select><button onclick="refreshSnaps(true)">刷新列表</button></div>
     <pre id="wvMsg"></pre>
    </div>
+  </div>
+
+  <div class="card" id="decodeCard"><h2>协议解析（可插拔解码器）</h2>
+   <div class="row">
+    <div><label>解析器（含第三方插件）</label><select id="decoderSel" onchange="onDecoderChange()"><option value="">— 加载中 —</option></select></div>
+    <div><label>历史波形快照</label><select id="decodeSnapshot"><option value="">— 从上方波形数据页加载的会话 —</option></select></div>
+   </div>
+   <div class="mini" id="decoderMeta">解析器版本、来源与能力将在选择后显示。</div>
+   <div class="secTitle">解析参数（由解析器 schema 自动生成）</div>
+   <div id="decodeParams" class="decodeParamsGrid"></div>
+   <div class="secTitle">A1 / Golden 与比对</div>
+   <div class="row"><input id="decodeA1" placeholder="A1 十六进制，如 AA55A65A010203（留空仅预览）"><select id="decodeAlign"><option value="sync">同步头对齐</option><option value="start">起始对齐</option></select></div>
+   <div class="row"><input id="decodeSync" value="AA 55 A6 5A" placeholder="同步头"><label class="caseLbl"><input type="checkbox" id="decodeLive"> 用实时波形（需连接设备）</label></div>
+   <div class="row"><button onclick="decodePreview()">预览解析</button><button class="primary" onclick="decodeRun()">解析并比对</button><button onclick="refreshDecodeSessions()">刷新报告</button></div>
+   <div class="annLegend"><span><i style="background:#3fb950"></i>数据</span><span><i style="background:#d29922"></i>地址/警告</span><span><i style="background:#f85149"></i>错误</span></div>
+   <div id="decodeFrames" class="readout" style="max-height:220px;overflow:auto">尚未解析。选择解析器与波形后点「预览解析」。</div>
+   <div class="row"><select id="decodeSessions"><option value="">— 解析报告 —</option></select><button onclick="openDecodeReport()">打开报告</button></div>
+   <pre id="decodeOut"></pre>
   </div>
  </div>
  <div id="vsplit" class="vsplit" title="拖动调整左右栏宽度（双击恢复默认）"></div>
@@ -1571,6 +1600,8 @@ const out=(id,v)=>document.getElementById(id).textContent=typeof v==='string'?v:
 async function j(url,opt){const r=await fetch(url,opt);return r.json();}
 const post=(url,body)=>j(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
 let currentTab='shot',WAVE=null,cursor=0,view={a:0,b:0},drag=null;
+let DECODE_ANNOT=[],DECODE_SEL=-1;  // v3.3: waveform annotation track
+const ANN_COLOR={info:'#3fb950',warning:'#d29922',danger:'#f85149',address:'#58a6ff',data:'#3fb950',error:'#f85149',crc:'#d2a8ff',start:'#79c0ff',stop:'#39d0d8'};
 const canvas=document.getElementById('waveCanvas'),ctx=canvas.getContext('2d');
 function switchTab(t){
  currentTab=t;
@@ -1665,6 +1696,33 @@ function drawWave(){
  ctx.fillText(hi.toFixed(3)+' V',6,14);ctx.fillText(lo.toFixed(3)+' V',6,h-26);
  ctx.font='12px sans-serif';
  series.forEach((s,si)=>{ctx.fillStyle=colorOf(s.channel,si);ctx.fillText(s.channel.replace('CHANnel','CH'),w-90,16+si*15);});
+ drawDecodeAnnotations(w,h,t,a,b,span);
+}
+// v3.3: draw the protocol annotation track below the waveform. Annotations
+// are time intervals from the decoder; every visible one gets a lane so that
+// overlapping frames stay legible. A selected frame is highlighted.
+function drawDecodeAnnotations(w,h,t,a,b,span){
+ if(!DECODE_ANNOT.length||!t.length)return;
+ const lanes={};let maxLane=0;
+ for(const an of DECODE_ANNOT){
+  const key=an.kind||'data';lanes[key]=(lanes[key]||0)+1;maxLane=Math.max(maxLane,lanes[key]);
+ }
+ const trackH=Math.min(90,28+maxLane*7),top=h-trackH+18;
+ ctx.fillStyle='rgba(13,17,23,.85)';ctx.fillRect(0,top-4,w,trackH);
+ const t0=t[a],t1=t[b],tr=Math.max(t1-t0,1e-12);
+ const laneByKind={};
+ DECODE_ANNOT.forEach((an,idx)=>{
+  const st=Number(an.start_s),en=Number(an.end_s);
+  if(en<t0||st>t1)return;
+  const kind=an.kind||'data';
+  const lane=laneByKind[kind]=(laneByKind[kind]||0)+1;
+  const x0=clamp((st-t0)/tr*(w-1),0,w-1),x1=clamp((en-t0)/tr*(w-1),0,w-1);
+  const color=ANN_COLOR[an.severity]||ANN_COLOR[kind]||'#8b949e';
+  const y=top-1+lane*6;
+  ctx.fillStyle=color;ctx.fillRect(Math.min(x0,x1),y-2,Math.max(2,Math.abs(x1-x0)),3);
+  if(idx===DECODE_SEL){ctx.strokeStyle='#e6edf3';ctx.lineWidth=1;ctx.strokeRect(Math.min(x0,x1)-1,y-4,Math.max(3,Math.abs(x1-x0))+2,7);}
+ });
+ ctx.fillStyle='#8b949e';ctx.font='10px ui-monospace,monospace';ctx.fillText('解码标注',6,top-7);
 }
 function updateReadout(){
  if(!WAVE)return;
@@ -2233,6 +2291,116 @@ j('/api/v1/files').then(f=>out('files',f.files.slice(-12))).catch(()=>{});
 refreshReplaySessions();
 syncRecordState();
 refreshSnaps(true);
+// ---- v3.3 protocol decode panel ------------------------------------
+let DECODE_INFO=[],DECODE_RESULT=null;
+async function initDecode(){
+ try{
+  const d=await j('/api/v1/decoders');
+  DECODE_INFO=d.decoders||[];
+  const sel=document.getElementById('decoderSel');
+  sel.innerHTML=DECODE_INFO.map(x=>'<option value="'+x.name+'">'+x.description+' ('+x.name+')</option>').join('')||'<option value="">无解析器</option>';
+  const cfg=await j('/api/v1/decode/config');
+  if(cfg.decoder&&[...sel.options].some(o=>o.value===cfg.decoder))sel.value=cfg.decoder;
+  onDecoderChange();
+  await refreshDecodeSnaps();await refreshDecodeSessions();
+  if(d.errors&&d.errors.length)out('decodeOut','插件加载告警：'+d.errors.join('；'));
+ }catch(e){out('decodeOut','解析器加载失败：'+e);}
+}
+function onDecoderChange(){
+ const name=document.getElementById('decoderSel').value;
+ const info=DECODE_INFO.find(x=>x.name===name);
+ document.getElementById('decoderMeta').textContent=info
+  ? ('版本 '+info.version+' · 来源 '+info.source+' · 能力 '+info.capabilities.join(', '))
+  : '未选择解析器。';
+ const box=document.getElementById('decodeParams');
+ if(!info||!info.params.length){box.innerHTML='<span class="mini">该解析器无参数。</span>';return;}
+ box.innerHTML=info.params.map(p=>{
+  const id='dp_'+p.key;
+  let ctl;
+  if(p.type==='enum')ctl='<select id="'+id+'">'+p.options.map(o=>'<option value="'+o+'">'+o+'</option>').join('')+'</select>';
+  else if(p.type==='bool')ctl='<select id="'+id+'"><option value="false">否</option><option value="true">是</option></select>';
+  else ctl='<input id="'+id+'" type="'+(p.type==='int'||p.type==='float'?'number':'text')+'" value="'+(p.default??'')+'"'+(p.type==='float'?' step="any"':'')+'>';
+  return '<div><label title="'+p.help+'">'+p.label+'</label>'+ctl+'</div>';
+ }).join('');
+}
+function decodeParams(){
+ const info=DECODE_INFO.find(x=>x.name===document.getElementById('decoderSel').value);
+ const outp={};if(!info)return outp;
+ for(const p of info.params){
+  const el=document.getElementById('dp_'+p.key);if(!el)continue;
+  let v=el.value;
+  if(p.type==='int')v=parseInt(v,10);
+  else if(p.type==='float')v=parseFloat(v);
+  else if(p.type==='bool')v=(v==='true');
+  outp[p.key]=v;
+ }
+ return outp;
+}
+async function refreshDecodeSnaps(){
+ try{
+  const d=await j('/api/v1/waveform/snapshots');
+  const sel=document.getElementById('decodeSnapshot');
+  sel.innerHTML='<option value="">— 选择历史波形 —</option>'+(d.snapshots||[]).map(s=>'<option value="'+s.file+'">'+s.file+(s.channel?' ('+s.channel+')':'')+'</option>').join('');
+ }catch(e){}
+}
+function decodeBody(withA1){
+ const body={decoder:document.getElementById('decoderSel').value,params:decodeParams(),
+  snapshot:document.getElementById('decodeSnapshot').value,
+  live:document.getElementById('decodeLive').checked,
+  sync_header:document.getElementById('decodeSync').value,
+  alignment:document.getElementById('decodeAlign').value};
+ if(withA1)body.a1=document.getElementById('decodeA1').value.replace(/\\s/g,'');
+ return body;
+}
+function renderDecodeFrames(d){
+ DECODE_RESULT=d;DECODE_ANNOT=d.annotations||[];DECODE_SEL=-1;
+ const head='解析器 '+d.decoder+' v'+d.version+' · '+d.points+' 点 · '+(d.annotations||[]).length+' 标注'+(d.errors&&d.errors.length?(' · 错误 '+d.errors.join(';')):'');
+ const rows=(d.frames||[]).slice(0,300).map((f,i)=>
+  '<tr class="'+(f.status!=='ok'?'err':'')+'" data-i="'+i+'" onclick="decodeSeek('+i+')"><td>'+f.index+'</td><td>'+f.kind+'</td><td>'+Number(f.start_s).toExponential(2)+'</td><td>'+(typeof f.value==='object'?JSON.stringify(f.value):f.value)+'</td><td>'+f.status+'</td></tr>').join('');
+ document.getElementById('decodeFrames').innerHTML=head+'<table class="frameTable"><thead><tr><th>#</th><th>类型</th><th>起始(s)</th><th>值</th><th>状态</th></tr></thead><tbody>'+rows+'</tbody></table>';
+ if(currentTab==='wave')drawWave();
+}
+async function decodePreview(){
+ out('decodeOut','解析中…');
+ try{const d=await post('/api/v1/decode/preview',decodeBody(false));
+  if(!d.ok){out('decodeOut',d);return;}
+  renderDecodeFrames(d);out('decodeOut','预览完成。');
+ }catch(e){out('decodeOut','解析失败：'+e);}
+}
+async function decodeRun(){
+ const a1=document.getElementById('decodeA1').value.replace(/\\s/g,'');
+ if(!a1){out('decodeOut','请先填写 A1（Golden）十六进制，或仅使用「预览解析」。');return;}
+ out('decodeOut','解析并比对中…');
+ try{const d=await post('/api/v1/decode/run',decodeBody(true));
+  if(!d.ok){out('decodeOut',d);return;}
+  renderDecodeFrames(d.decoder?{...d.decoder,points:d.capture?.points||0}:d);
+  out('decodeOut',{verdict:d.verdict,reason:d.reason,report:d.report_url,frames:(d.decoder?.frames||[]).length});
+  refreshDecodeSessions();
+ }catch(e){out('decodeOut','比对失败：'+e);}
+}
+function decodeSeek(i){
+ DECODE_SEL=i;
+ const rows=document.querySelectorAll('#decodeFrames .frameTable tbody tr');
+ rows.forEach((r,k)=>r.classList.toggle('sel',k===i));
+ const an=(DECODE_RESULT?.annotations||[])[i];
+ if(an&&WAVE&&WAVE.times&&WAVE.times.length){
+  const t=Number(an.start_s);let lo=0,hi=WAVE.times.length-1;
+  while(lo<hi){const m=(lo+hi)>>1;if(WAVE.times[m]<t)lo=m+1;else hi=m;}
+  view={a:Math.max(0,lo-20),b:Math.min(WAVE.times.length-1,lo+20)};
+  cursor=lo;drawBoth();
+ }
+}
+async function refreshDecodeSessions(){
+ try{const d=await j('/api/v1/decode/sessions');
+  const sel=document.getElementById('decodeSessions');
+  sel.innerHTML='<option value="">— 解析报告 —</option>'+(d.sessions||[]).map(s=>'<option value="'+s.report_url+'">'+s.id+' / '+s.verdict+' / '+s.protocol+'</option>').join('');
+ }catch(e){}
+}
+function openDecodeReport(){
+ const url=document.getElementById('decodeSessions').value;
+ if(url)window.open(url,'_blank');
+}
+initDecode();
 window.addEventListener('resize',()=>{if(currentTab==='wave'){drawWave();}});
 // Draggable left/right splitter. The right pane takes the remaining width,
 // so dragging this one boundary resizes both sides together.
@@ -2459,6 +2627,19 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/record/waveform":
             self._guard(lambda: {"ok": True, **self.service.waveform_state()})
             return
+        if path == "/api/v1/decoders":
+            self._guard(lambda: self.service.decoder_service.list_decoders())
+            return
+        if path == "/api/v1/decode/config":
+            self._guard(lambda: self.service.decoder_service.decode_config())
+            return
+        if path == "/api/v1/decode/sessions":
+            self._guard(lambda: self.service.decoder_service.list_sessions())
+            return
+        if path.startswith("/api/v1/decode/sessions/") and path.endswith("/report"):
+            rel = path[len("/api/v1/decode/sessions/"):-len("/report")]
+            self._guard(lambda: self._serve_decode_report(rel))
+            return
         if path == "/api/v1/files":
             self._guard(lambda: self.service.list_files())
             return
@@ -2479,6 +2660,68 @@ class Handler(BaseHTTPRequestHandler):
             ".json": "application/json",
         }.get(suffix, "application/octet-stream")
         self._send(200, target.read_bytes(), ctype)
+
+    def _serve_decode_report(self, name: str) -> dict[str, Any]:
+        """Serve a consistency report.html, rejecting path traversal."""
+        rel = unquote(name)
+        if "/" in rel or "\\" in rel or ".." in rel:
+            raise DhoCaptureError(f"Invalid session id: {name}")
+        root = (Path(self.service.config.http.output_root) / "consistency").resolve()
+        target = (root / rel / "report.html").resolve()
+        if not str(target).startswith(str(root)) or not target.is_file():
+            raise DhoCaptureError(f"Report not found: {name}")
+        self._send(200, target.read_bytes(), "text/html; charset=utf-8")
+        return {"ok": True}
+
+    def _decode_waveform(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Resolve the waveform to decode: inline, saved snapshot, or live."""
+        if body.get("voltages") and body.get("times"):
+            return body
+        snapshot = str(body.get("snapshot") or "")
+        if snapshot:
+            return self.service.load_snapshot(snapshot)
+        if body.get("live"):
+            return self.service.waveform_preview({
+                "channel": str(body.get("channel") or ""),
+                "mode": str(body.get("mode") or "RAW"),
+                "points": body.get("points", 20000),
+            })
+        raise DhoCaptureError("请提供历史波形（snapshot）或勾选实时波形（live）")
+
+    def _apply_decode_config(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Persist the selected decoder / params in memory for this run."""
+        d = self.service.config.decode
+        if "decoder" in body:
+            name = str(body["decoder"])
+            self.service.decoder_service._decoder(name)  # validate name
+            d.decoder = name
+        if "params" in body and isinstance(body["params"], dict):
+            d.params = dict(body["params"])
+        for key in ("plugin_dirs", "enabled_plugins"):
+            if key in body and isinstance(body[key], list):
+                setattr(d, key, [str(x) for x in body[key]])
+        if any(key in body for key in ("plugin_dirs", "enabled_plugins")):
+            # Rebuild the registry so newly enabled plugins show up at once.
+            self.service.decoder_service.reload_registry()
+        return {"ok": True, **self.service.decoder_service.decode_config()}
+
+    def _decode_preview(self, body: dict[str, Any]) -> dict[str, Any]:
+        wf = self._decode_waveform(body)
+        return self.service.decoder_service.decode_waveform(
+            wf, decoder=str(body.get("decoder") or ""),
+            params=body.get("params") if isinstance(body.get("params"), dict) else None,
+        )
+
+    def _decode_run(self, body: dict[str, Any]) -> dict[str, Any]:
+        wf = self._decode_waveform(body)
+        return self.service.decoder_service.run_offline(
+            wf, a1_hex=str(body.get("a1") or ""),
+            decoder=str(body.get("decoder") or ""),
+            params=body.get("params") if isinstance(body.get("params"), dict) else None,
+            sync_header=str(body.get("sync_header") or "AA 55 A6 5A"),
+            alignment=str(body.get("alignment") or "sync"),
+            session=str(body.get("session") or ""),
+        )
 
     def _sender_devices(self) -> dict[str, Any]:
         """Best-effort sender-side device enumeration for the config panel."""
@@ -2663,6 +2906,9 @@ class Handler(BaseHTTPRequestHandler):
             "/api/v1/serial/sync/rules/test": lambda b: self._sync_call("test_rule", b),
             "/api/v1/serial/sync/report": lambda b: self._sync_call("report", b),
             "/api/v1/serial/sync/verify": lambda b: self._sync_call("verify", b),
+            "/api/v1/decode/config": self._apply_decode_config,
+            "/api/v1/decode/preview": self._decode_preview,
+            "/api/v1/decode/run": self._decode_run,
         }
         handler = routes.get(path)
         if handler is None:

@@ -244,3 +244,27 @@ def test_main_has_exactly_three_columns_without_stray_div():
     assert ids == ["leftPane", "vsplit", "rightPane"]
     # the stray element was literally an empty <div> between the two panes
     assert not re.search(r"</div>\s*<div>\s*</div>\s*<div id=\"vsplit\"", main)
+
+
+def test_protocol_decode_panel_and_annotations():
+    """v3.3 P0: protocol panel, dynamic params, annotation track and frame table."""
+    from dho_capture.server import CONSOLE_HTML
+
+    assert 'id="decodeCard"' in CONSOLE_HTML
+    assert 'id="decoderSel"' in CONSOLE_HTML
+    assert 'id="decodeParams"' in CONSOLE_HTML
+    assert 'id="decodeSnapshot"' in CONSOLE_HTML
+    assert 'id="decodeA1"' in CONSOLE_HTML
+    assert 'id="decodeFrames"' in CONSOLE_HTML
+    assert 'id="decodeOut"' in CONSOLE_HTML
+    # API wiring
+    assert "'/api/v1/decoders'" in CONSOLE_HTML
+    assert "'/api/v1/decode/preview'" in CONSOLE_HTML
+    assert "'/api/v1/decode/run'" in CONSOLE_HTML
+    assert "'/api/v1/decode/sessions'" in CONSOLE_HTML
+    # annotation overlay in the canvas renderer + click-to-seek frame table
+    assert "DECODE_ANNOT" in CONSOLE_HTML
+    assert "function drawDecodeAnnotations" in CONSOLE_HTML
+    assert "decodeSeek(" in CONSOLE_HTML
+    # Panel lives on the left, next to the waveform it annotates
+    assert CONSOLE_HTML.index('id="decodeCard"') < CONSOLE_HTML.index('id="vsplit"')

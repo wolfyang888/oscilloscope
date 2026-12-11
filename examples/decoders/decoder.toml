@@ -1,0 +1,5 @@
+[decoder]
+name = "modbus_rtu"
+module = "modbus_rtu"
+factory = "create_decoder"
+enabled = true

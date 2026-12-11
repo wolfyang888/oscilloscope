@@ -1,9 +1,9 @@
-# 示波器采样数据解码与一致性验证方案（plan3，v3.2）
+# 示波器采样数据解码与一致性验证方案（plan3，v3.3）
 
 > 目标：发送方 A 发送数据 A1，经链路传输后被示波器采样得到 B1，对 B1 解码得到 A11，比对 A1 与 A11 是否一致。
-> v1 初稿于 2026-12-09 16:16 生成；v2 于同日 16:50 起逐条对照工程源码、本机 RIGOL 编程手册、sigrok 源码和 GitHub API 审核后改写；v3 于 2026-12-10 新增「发送方 / 接收方角色抽象、多接入方式适配、Web 控制台界面重构」需求；v3.1 于 2026-12-11 按用户确认结果修订（USB、LAN VXI-11、独立日志源模块、一致性面板延后）；v3.2 于 2026-12-11 确认接收方界面设计，并补充取数模式的采样率默认值规则（normal / raw 均默认取 DHO924S SDK 支持的最高采样率，而非硬件 RAW 采样率）。
+> v1 初稿于 2026-12-09 16:16 生成；v2 于同日 16:50 起逐条对照工程源码、本机 RIGOL 编程手册、sigrok 源码和 GitHub API 审核后改写；v3 于 2026-12-10 新增「发送方 / 接收方角色抽象、多接入方式适配、Web 控制台界面重构」需求；v3.1 于 2026-12-11 按用户确认结果修订（USB、LAN VXI-11、独立日志源模块、一致性面板延后）；v3.2 于 2026-12-11 确认接收方界面设计，并补充取数模式的采样率默认值规则（normal / raw 均默认取 DHO924S SDK 支持的最高采样率，而非硬件 RAW 采样率）；v3.3 于 2026-12-11 新增「第三方波形协议解析器插件化与展示」需求，并将其提升为剩余工作的 **P0 最高优先级**（§0.3、§4.8、§5 步骤 8、§6.9）。
 > 与 `plan2.md` 的区别：plan2 解决「串口日志与波形如何对齐并组成证据链」；本方案解决「发送的原始字节与解码出的字节是否逐一相同」。
-> **v3.2 当前状态：接收方界面设计已确认，采样率默认值规则已补入；2026-12-11 在 `v2.0` 分支上完成步骤 0（端点/日志源/串口泛化/网络与 USB 适配器/界面重构）与步骤 1~4（RAW 采集、双引擎解码、对齐比对、报告与 CLI），全量 251 项测试通过。步骤 5（sigrok）、6（多协议）、7（证据链接入）与步骤 0.7 的真机端到端联调仍未做；LAN VXI-11 仍为未实测。**
+> **v3.3 当前状态：接收方界面设计已确认，采样率默认值规则已补入；2026-12-11 在 `v2.0` 分支上完成步骤 0（端点/日志源/串口泛化/网络与 USB 适配器/界面重构）与步骤 1~4（RAW 采集、双引擎解码、对齐比对、报告与 CLI），以及 P0 步骤 8（第三方协议解析器插件化与展示：decoder_api 注册表 + 内置 UART 适配 + CLI/config + 离线 API + Web 面板 + Modbus RTU 示例插件），全量 263 项测试通过。步骤 5（sigrok）、6（多协议）、7（证据链接入）与步骤 0.7 的真机端到端联调仍未做。LAN VXI-11 上一版本已实测通过，当前实现未改动。**
 
 ---
 
@@ -28,7 +28,7 @@
 | 序号 | 确认项 | 结论 | 对文档的影响 |
 |---|---|---|---|
 | 1 | 接入方式第三项 | **是 USB**，需求原文的「UWB」为笔误 | 全文改为 USB；参数为接口类型（CDC / USBTMC / 厂商）+ VID / PID / 序列号；CDC 走串口驱动，参数等同串口 |
-| 2 | 接收方网络接入 | **LAN VXI-11** | `[receiver] mode` 主选 `vxi11`；LAN Socket 保留为兼容备选；需要 pyVISA 运行时，本机尚未实测通 |
+| 2 | 接收方网络接入 | **LAN VXI-11** | `[receiver] mode` 主选 `vxi11`；LAN Socket 保留为兼容备选；需要 pyVISA 运行时，上一版本已实测可用，当前实现未改动 |
 | 3 | 触发与 A1 | 无文本日志的场景（信号发生器）**改用发送完成状态或接收方同步头触发**；新增**独立日志源模块**，处理文本日志与测试向量文件两类输入，统一调用事件触发器 | 新增 `log_source.py`；§1.1 通道②改为事件源；§6.7 重写 |
 | 4 | 一致性验证面板 | **本版本不改界面**，只保留 CLI 路径 | §4.5 删除面板；§4.6 相关接口标为延后；§5 步骤 0.7 取消 |
 
@@ -44,6 +44,19 @@
 > 用户明确：这里的「SDK」指 **DHO924S 的 SDK**，不是泛指的采集层。「DHO924S SDK 支持的最高采样率」与「硬件 RAW 采样率」是两个不同概念，定义见 §6.1：前者是该 SDK 针对 DHO924S 在当前接入方式下可稳定采集并读回的上限，后者是示波器前端 ADC 的理论上限（单通道 1.25 GSa/s）；两者不可混用。
 >
 > **事实核对（2026-12-11）**：RIGOL 官方并未为 DHO 系列单独发布独立语言 SDK，实际落地的 SDK 是 SCPI 命令集 + UltraSigma / VISA 驱动；且 `:WAVeform:MODE NORMal/RAW` 决定的是**读取范围**（屏幕缓冲区 vs 采集存储器），本身不改变采样率。采样率由开启的通道数决定且只读。因此「SDK 支持的最高采样率」在本工程语境下指 SDK 在当前接口（USB TMC / LAN VXI-11）下对 DHO924S 能稳定传输的最高采样率，作为默认输入建议；最终实际值仍以 `:ACQuire:SRATe?` 回读为准。
+
+### 0.3 v3.3 需求变更：第三方协议解析器插件化（2026-12-11，P0）
+
+| 序号 | 新增 / 变更 | 结论 | 落到文档的位置 |
+|---|---|---|---|
+| 1 | 当前是否支持针对波形的协议解析 | **仅 UART / RS232 有完整链路**：示波器内置 BUS RS232（引擎 S）+ 自研离线 UART 解码（引擎 R），见 `bus_decode.py` / `uart_replay.py` / `consistency.py` | §1.4、§3.1、§4.8 |
+| 2 | 支持了哪些协议 | 工程内：UART / RS232；示波器固件还支持 PARallel / SPI / IIC / LIN / CAN，但工程尚未接入；sigrok 131 个解码器仅做过评估，未实现 | §3.1、§5 步骤 6、§4.8 |
+| 3 | 是否支持第三方扩展协议解析器 | **当前不支持**。现有 `BusTransport` / `SenderEndpoint` / `ReceiverEndpoint` 是设备传输接口，`log_source.py` 是日志源接口，都不是波形协议解析器插件接口 | §4.8、§5 步骤 8 |
+| 4 | 第三方协议解析器接口 | 新增 `decoder_api.py`：统一 `WaveformDecoder` 协议、`ParamSpec` / `DecodedFrame` / `Annotation` 数据类、能力声明与注册表；支持 entry point 与本地目录两种发现方式 | §4.8、§6.9 |
+| 5 | 怎么展示 | 新增 Web「协议解析」面板：解析器下拉、按 `params_schema()` 自动生成参数表单、波形叠加标注、解码帧表格、报告页协议段；补 `/api/v1/decoders`、`/api/v1/decode/*` | §4.5、§4.6、§6.9 |
+| 6 | 优先级 | **提升为 P0 最高优先级**，在剩余工作中排在步骤 0.7、5、6、7 之前；不改变已完成步骤 0~4 的交付物 | §5、§8、§12 |
+
+> 用户原话要点：「能放到一行的放到一行」属于界面紧凑化，已完成；本需求指**协议解析器的可扩展能力与展示**，是新的功能需求，不能只改文案。
 
 ### 0.2 v2 审核修订记录
 
@@ -171,7 +184,7 @@ v2 只画了「发送 → 采样 → 解码 → 比对」一条线。v3 明确 P
 | 发送方 | 嵌入式设备 / 信号发生器 | 网络 | TCP / UDP 套接字，IP + 端口 + 帧定界 | `socket_transport.py` 的收包与行读取思路 | **新增适配器** |
 | 发送方 | 嵌入式设备 / 信号发生器 | **USB** | 三种接口类型：CDC 虚拟串口（表现为 COMx）/ USBTMC / 厂商自定义 | `usb_transport.py`、`usbtmc.py`、`platforms.py` | **新增适配器**；CDC 参数等同串口 |
 | 接收方 | 示波器 DHO924S | USB TMC | WinUSB 原生（零依赖） | `usb_transport.py` + `usbtmc.py` | **已实现且实测可用**，当前唯一实测可用的控制通道 |
-| 接收方 | 示波器 DHO924S | **网络：LAN VXI-11** | VXI-11 over TCP（pyVISA） | `transport.py`（pyvisa 可选依赖） | 代码已具备；本机固件下尚未实测通，需确认网口 / 固件 / 端口（§6.8） |
+| 接收方 | 示波器 DHO924S | **网络：LAN VXI-11** | VXI-11 over TCP（pyVISA） | `transport.py`（pyvisa 可选依赖） | 代码已具备；上一版本已实测可用，当前实现未改动（§6.8） |
 | 接收方 | 示波器 DHO924S | 网络：LAN Socket（兼容备选） | TCP 5025 | `socket_transport.py` | 保留，不作为主选 |
 | 接收方 | 任意示波器 / 逻辑分析仪 | 离线文件 | CSV / WFM 波形文件 | `waveform.py` | 离线路径，不属于在线接入 |
 
@@ -588,6 +601,8 @@ sweep = "AUTO"
 7. 采样率输入框默认值由程序填入「DHO924S SDK 支持的最高采样率」（§6.1），不写死 6.25 MHz；切换取数模式（NORMal ↔ RAW）时**保持该默认值不变**，两种模式共用同一上限。用户手动改过的值在切换模式时予以保留，不被重置。
 8. 「应用采样率」按钮沿用现有 `set_sample_rate()`：DHO924S 忽略直接写 `:ACQuire:SRATe`，实际由时基换算；点击后回读 `:ACQuire:SRATe?` 显示真实值。SDK 最高采样率是默认输入值，不保证设备在该值下一定能达到，最终以回读值为准。
 
+**v3.3 界面新增（P0）**：新增独立的「协议解析」面板，不复用旧一致性验证面板。面板包含：解析器下拉（来自注册表）、按 `params_schema()` 自动生成参数表单、「解析预览 / 保存到报告」按钮、波形画布 Annotation 叠加层、解码帧表格（时间 / 类型 / 值 / 状态 / 位 / 子帧）。点击 Annotation 或表格行应定位波形时间轴；错误状态使用醒目样式并显示 `status` 文案。
+
 ### 4.6 Web API 变更（v3 新增）
 
 | 接口 | 方法 | 用途 | 兼容策略 |
@@ -598,7 +613,13 @@ sweep = "AUTO"
 | `/api/v1/sender/golden` | GET / POST | 查看 / 设置 A1 来源，上传测试向量文件 | 新增 |
 | `/api/v1/serial/sync/*` | 全部保留 | 证据链联动原有接口 | **不改路径**，内部转发到 `SenderService` |
 | `/api/v1/connection/*` | 全部保留 | 接收方连接原有接口 | **不改路径**，映射到 `[receiver]` |
-| `/api/v1/consistency/*` | — | 一致性验证 | **本版本不做**，CLI 保留（§5 步骤 4） |
+| `/api/v1/consistency/*` | — | 一致性验证 | 仍不在本版本范围，CLI 保留（§5 步骤 4） |
+| `/api/v1/decoders` | GET | 列出已注册解析器：名称、版本、能力、参数 schema | v3.3 新增，P0 |
+| `/api/v1/decode/config` | GET / POST | 读取 / 设置当前解析器与参数 | v3.3 新增，P0 |
+| `/api/v1/decode/preview` | POST | 对已加载波形做离线解析，返回 `DecoderResult`（不落盘、不触发设备） | v3.3 新增，P0 |
+| `/api/v1/decode/run` | POST | 触发一次完整采集 + 解析 + 比对，返回会话 ID | v3.3 新增，P0 |
+| `/api/v1/decode/sessions/<id>` | GET | 读取 `result.json`、帧列表与 Annotations | v3.3 新增，P0 |
+| `/api/v1/decode/sessions/<id>/report` | GET | 打开带协议段的 `report.html` | v3.3 新增，P0 |
 
 原则：**只增不改**。plan2 的所有前端调用、CLI 与测试无需修改即可继续工作。
 
@@ -610,12 +631,124 @@ sweep = "AUTO"
 4. 界面卡片改名与合并只动 `CONSOLE_HTML` 的结构，`switchTab` / `refreshSnaps` / `loadSession` 等 JS 函数名与 DOM ID 尽量保持不变，避免再次出现「整个 script 失效」的问题（2026-12-10 已发生过一次，由 Python 字符串转义引起）。
 5. 新增 `tests/test_console_html.py` 的守卫要同步扩展到新面板：关键函数存在性、`<script>` 内无裸控制字符、下拉切换函数可解析。
 6. 一致性验证接口与面板延后，不影响现有 `/api/v1/serial/sync/*` 与 `/api/v1/connection/*`。
+7. v3.3 新增的「协议解析面板」与旧「一致性验证面板」是两件事：前者是 P0，负责解析器选择、参数、波形标注与帧表；后者仍延后。不要复用旧面板的「本版本不做」结论来阻塞 P0。
+
+### 4.8 第三方协议解析器插件接口（v3.3 新增，P0）
+
+**目标**：把「协议解析」从 UART 硬编码改造成可注册、可配置、可展示的能力。第三方只需实现 §4.8.2 的接口并注册，就能出现在控制台协议下拉框中；主流程不感知具体协议。
+
+#### 4.8.1 模块划分
+
+| 模块 | 状态 | 职责 |
+|---|---|---|
+| `decoder_api.py` | 新增 | `WaveformDecoder` 协议、`ParamSpec` / `DecodedFrame` / `Annotation` / `DecoderResult` 数据类、能力常量、注册表与发现逻辑 |
+| `builtin/uart_decoder.py` 或 `uart_decoder.py` | 新增适配层 | 把现有 `decode_uart_records()` 与 `query_bus_table()` 包装成 `WaveformDecoder`，保持 UART 行为不变 |
+| `decoder_plugins/` | 新增目录（可选） | 本地插件目录；放 `*.py` 或带 `manifest.toml` 的包，开发期免安装 |
+| `config.py` | 扩展 | 新增 `[decode]`：`protocol`、`params`、`plugin_dirs`、`enabled_plugins` |
+| `consistency.py` | 重构 | 从直接调 UART 函数改为经注册表取 decoder；双引擎比对、A1/A11 比对 logic 不变 |
+| `cli.py` | 扩展 | `consistency run --decoder NAME --decoder-param KEY=VALUE`，`--protocol` 保留为 UART 兼容别名 |
+| `server.py` | 扩展 | 协议解析面板、解析器列表/参数/预览/运行 API、波形标注渲染 |
+| `consistency_report.py` | 扩展 | 报告增加协议段：解析器名称/版本、参数、帧摘要、Annotations、哈希 |
+
+#### 4.8.2 第三方解析器必须实现的接口
+
+```python
+class WaveformDecoder(Protocol):
+    name: str                  # 唯一标识，如 "modbus_rtu"
+    version: str
+    description: str
+
+    def capabilities(self) -> set[str]: ...
+
+    def params_schema(self) -> list[ParamSpec]: ...
+
+    def validate_params(self, params: dict) -> dict: ...
+
+    def decode_logic(
+        self, levels: list[int], t0_s: float, dt_s: float, params: dict
+    ) -> DecoderResult: ...
+
+    def annotations(self, result: DecoderResult) -> list[Annotation]: ...
+```
+
+可选能力（通过 `capabilities()` 声明，未声明时 UI 与主流程不得调用）：
+
+| 能力 | 方法 | 用途 |
+|---|---|---|
+| `scope_bus` | `configure_scope(scope, params) -> list[str]` | 下发 `:BUS<n>:*` 配置，返回实际命令供报告记录 |
+| `scope_bus` | `parse_bus_table(raw, params) -> DecoderResult` | 解析 `:BUS<n>:DATA?`，作为引擎 S |
+| `byte_compare` | `canonical_bytes(result) -> bytes` | 把帧还原为可比较的 A11 字节流 |
+| `stacked` | `children_of(frame) -> list[DecodedFrame]` | 支持 UART→Modbus、I2C→EEPROM 等堆栈解码 |
+| `custom_report` | `render_summary(result) -> dict` | 向报告追加协议专属摘要 |
+
+#### 4.8.3 统一数据类
+
+```python
+@dataclass(frozen=True)
+class ParamSpec:
+    key: str
+    label: str
+    type: str                 # int | float | str | bool | enum | bytes
+    default: object
+    options: tuple[str, ...] = ()
+    minimum: float | None = None
+    maximum: float | None = None
+    help: str = ""
+
+@dataclass(frozen=True)
+class DecodedFrame:
+    index: int
+    protocol: str
+    kind: str                 # byte | frame | event | error
+    start_s: float
+    end_s: float
+    value: int | bytes | dict
+    status: str = "ok"        # ok | framing_error | parity_error | crc_error | ...
+    bits: tuple[int, ...] = ()
+    fields: dict = field(default_factory=dict)
+    children: tuple["DecodedFrame", ...] = ()
+
+@dataclass(frozen=True)
+class Annotation:
+    start_s: float
+    end_s: float
+    label: str
+    kind: str                 # address | data | crc | start | stop | error | ...
+    severity: str = "info"    # info | warning | danger
+
+@dataclass(frozen=True)
+class DecoderResult:
+    frames: list[DecodedFrame]
+    params: dict
+    engine: str               # R | S | G
+    warnings: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+```
+
+兼容约束：`DecodedFrame` 必须能转成现有 `ByteRecord` 所需字段（`index/value/t_start_s/t_end_s/status/bits`）；字节型协议用 `canonical_bytes()` 提供 A11，非字节型协议也要给出可复验的规范化载荷，否则比对结论只能是 `INCONCLUSIVE`。
+
+#### 4.8.4 注册与发现
+
+1. 内置 UART 解码器在 `decoder_api` 初始化时注册。
+2. 第三方包通过 `pyproject.toml` 的 entry point 注册：
+
+```toml
+[project.entry-points."dho_capture.decoders"]
+modbus_rtu = "my_package.modbus_rtu:create_decoder"
+```
+
+3. 开发期支持 `[decode].plugin_dirs` 指向本地目录，扫描 `decoder.toml`（`module` / `factory` / `enabled`）。
+4. 注册表校验 `name` 唯一、接口完整、能力声明与方法存在；重复名称报错并列出来源。
+5. 插件是**进程内可信代码**，只加载用户显式启用的插件；不从网络自动下载，不默认执行未知目录里的代码。
+6. 每个插件记录 `name/version/source` 到 `result.json`，保证报告可复现。
 
 ---
 
 ## 5. 实施步骤
 
 > v3 增加前置「步骤 0」。原 v2 的步骤 1~7 编号保持不变，但都依赖步骤 0 的 0.1~0.3 完成。建议先把**串口路径**打通完整闭环，再扩展到网络 / USB，不要一次性铺开。
+>
+> **v3.3 优先级调整（2026-12-11）**：步骤 8「第三方协议解析器插件化与展示」为 **P0 最高优先级**。步骤 0~4 已完成，不再调整；剩余工作中执行顺序为 **8 → 0.7 → 5 → 6 → 7**。步骤 8 不依赖真机，使用已有会话波形即可完成绝大部分开发与验收。
 
 ### 步骤 0：端点抽象、日志源与界面重构（v3 新增前置）
 
@@ -678,11 +811,13 @@ python -m dho_capture consistency report
 
 完成标准：一条命令完成整个流程并给出结论；离线打开 `report.html` 能看到结论、差异列表和差异位置附近的波形。
 
-### 步骤 5：sigrok-cli 外部引擎（可选）
+### 步骤 5：sigrok-cli 外部引擎（可选）—— 已通过插件实现（2026-12-11）
 
-1. 导出逻辑 CSV（带表头）。
-2. 通过子进程调用 `sigrok-cli`，解析输出。
-3. 作为第三个引擎参与比对。
+1. 导出逻辑 VCD（保留采样时基，由 `dt` 反推 `$timescale`，避免位宽失真）。
+2. 通过子进程调用 `sigrok-cli -I vcd -P <protocol>`，解析 `起-止 解码器: 文本` 注解输出。
+3. 以 `examples/decoders/sigrok_bridge.py` 第三方插件形式落地，不侵入主流程、不链接 GPL 库；
+   不声明 `byte_compare`（sigrok 注解是展示文本，不是无损字节流），故不直接参与 A1/A11 比对。
+4. 未安装 sigrok-cli 时插件仍注册、Web 下拉可见，decode 返回明确中文错误而非崩溃。
 
 ### 步骤 6：多协议（按需）
 
@@ -694,6 +829,22 @@ python -m dho_capture consistency report
 
 1. 把 A1 文件的哈希、波形文件哈希和比对结果写入现有证据链。
 2. 一致性验证的 Web 面板留到后续版本（本版本不做）。
+
+### 步骤 8：第三方协议解析器插件化与展示（v3.3 新增，P0 最高优先级）
+
+| 子步骤 | 内容 | 完成标准 |
+|---|---|---|
+| 8.1 | 新增 `decoder_api.py`：数据类、能力常量、注册表、entry point / 本地目录发现 | 单元测试覆盖重复注册、缺接口、能力与方法不匹配、禁用插件不加载 |
+| 8.2 | 把现有 UART 包装成内置 decoder；`consistency.py` 改为按名称取 decoder | 现有 `consistency run --protocol uart` 全部测试通过，输出与改造前逐字段一致 |
+| 8.3 | `config.py` 增加 `[decode]`，CLI 增加 `--decoder` / `--decoder-param` | 命令行可切换已注册解析器并传参；旧 `--protocol uart` 仍可用 |
+| 8.4 | 抽象 `decode_logic` / `parse_bus_table` / `canonical_bytes`，让引擎 S、R、比对流程与协议解耦 | 新增一个测试协议时无需修改 `consistency.py` |
+| 8.5 | `result.json` / `report.html` 增加协议段：解析器名/版本、参数、帧摘要、Annotations、插件来源 | 离线报告能独立看到协议解析结果；旧字段不删 |
+| 8.6 | HTTP API：`/api/v1/decoders`、`/api/v1/decode/config|preview|run|sessions` | 不接设备时也能用历史波形做 preview；越界路径仍拒绝 |
+| 8.7 | Web「协议解析」面板：下拉、动态参数、预览、Annotation 叠加、帧表、点击定位 | `tests/test_console_html.py` + `node --check` + 无头截图通过；参数切换不破坏其他面板 |
+| 8.8 | 提供 1 个第三方示例插件（建议 Modbus RTU over UART），含测试与 README | 示例插件通过 entry point 注册，界面可选中并显示中文标签、帧表与错误状态 |
+| 8.9 | 文档与验收：更新 §8/§9/§10/§12，跑全量测试 | 全量测试通过；Bug 表记录每个修复；本步骤先于 0.7/5/6/7 完成 |
+
+**完成定义**：用户能在界面选任意已注册解析器、填参数、对历史/实时波形解析，看到波形标注与帧表；第三方按 §4.8.2 实现后无需改主流程即可接入。
 
 ---
 
@@ -847,11 +998,74 @@ A1 与 A11 必须从同一个字节开始比较，否则会整帧错位、全部
 | 接入方式 | 现有实现 | 注意事项 |
 |---|---|---|
 | USB TMC | `usb_transport.py` + `usbtmc.py`（WinUSB 原生，零依赖），当前实测可用 | 句柄独占，所有设备操作加锁；`read_raw` 每次最多 20480 字节需循环；命令不能复合；`USB 复位` 用于清理停滞 Bulk 管道 |
-| **LAN VXI-11** | `transport.py` 的 `ScopeTransport`，经 pyVISA 连接（资源字符串如 `TCPIP0::192.168.1.100::inst0::INSTR`） | 需要本机装 VISA 运行时；本机固件下尚未实测通，需确认网口、IP、固件版本与 VXI-11 服务是否开启；未确认前界面标注「未实测」，不得静默当作可用 |
+| **LAN VXI-11** | `transport.py` 的 `ScopeTransport`，经 pyVISA 连接（资源字符串如 `TCPIP0::192.168.1.100::inst0::INSTR`） | 上一版本已实测可用，当前实现未改动；界面不再标注「未实测」。连接失败时仍需检查网口、IP、固件版本与 VXI-11 服务是否开启，不得静默当作默认可用通道 |
 | LAN Socket（兼容备选） | `socket_transport.py`，TCP 5025 | 保留但不作为主选；部分固件可能未开放 5025 |
 | 离线波形文件 | `waveform.py` 的 `read_waveform_file()` | 不属于在线接入，但可作为「接收方不可用」时的降级路径，用已有 CSV / JSON 波形做解码比对 |
 
 **网络接入时的额外风险**：网络抖动会放大「命中 → `:STOP`」延迟（§6.7）；大波形数据传输耗时更长；建议把「等待触发并截图」这类交互操作与一致性验证分开，验证流程走一次性 RAW 读取并在结束后统一恢复 `:RUN`。
+
+### 6.9 第三方协议解析器接入细节（v3.3 新增，P0）
+
+**核心原则**：主流程只认 `WaveformDecoder`，不认具体协议；UART 只是第一个内置实现。
+
+#### 6.9.1 数据流
+
+```text
+RAW 波形 / 历史会话波形
+    → logic.py（电压 → 逻辑位；已有）
+    → decoder.decode_logic(levels, t0_s, dt_s, params)   [必选]
+    → DecoderResult(frames, annotations, warnings, errors)
+    → canonical_bytes(result) → A11                      [byte_compare 能力]
+    → consistency.compare_bytes(A1, A11)                 [已有]
+    → result.json + report.html + Web 标注/帧表           [扩展]
+```
+
+示波器内置解码器是可选旁路：
+
+```text
+scope BUS configured by decoder.configure_scope(scope, params)
+    → :BUS<n>:DATA?
+    → decoder.parse_bus_table(raw, params)
+    → 引擎 S，与引擎 R 比对
+```
+
+#### 6.9.2 与现有 UART 的兼容边界
+
+1. `decode_uart_stream()`、`cross_check_three_way()`、`decode_uart_records()`、`bus_events_to_records()` 的现有签名和行为**保持不变**，内置 UART decoder 只是新外壳。
+2. `ByteRecord` 继续存在；`DecodedFrame.to_byte_record()` 兼容旧字段。
+3. `result.json` 保留 `protocol: "uart"`、`decode.engine_s/engine_r`、`compare` 等旧键；新增 `decoder`、`frames`、`annotations` 键。
+4. CLI 默认仍为 UART；`--protocol` 仅接受 `uart`，多协议从 `--decoder` 开始。
+
+#### 6.9.3 参数与配置
+
+```toml
+[decode]
+protocol = "uart"              # 兼容旧字段
+decoder = "uart"               # v3.3 主字段
+params = {}                    # 解析器专属参数
+plugin_dirs = []               # 本地插件目录，默认空
+enabled_plugins = []           # 白名单；空表示只加载内置
+```
+
+`params_schema()` 决定 Web 表单与 CLI 参数校验；`validate_params()` 在 UI 保存和 CLI 运行前都调用，错误必须给出字段级提示，不允许把 `NaN` / 空字符串静默传给解码器。
+
+#### 6.9.4 展示细节
+
+- 波形画布：Annotations 按 `start_s/end_s` 映射到 x 轴，画在波形下方独立轨道；`kind` 决定标签文案，`severity` 决定样式；同一时刻多 Annotation 垂直错开。
+- 帧表：列 = 序号、协议、类型、起止时间、值、状态、差异位、子帧数；点击行高亮 Annotation 并把波形光标移到 `start_s`。
+- 报告页：在现有「解码与双引擎」之前插入「协议解析」段，显示解析器名/版本/来源、参数、帧统计、错误/告警；差异表继续沿用现有 A1/A11 表格。
+- 无 Annotation 能力的解析器：仍显示帧表和 `fields` JSON，不强行画图。
+- 无 `byte_compare` 能力的解析器：比对结论只能为 `INCONCLUSIVE`，报告写明「该协议未提供规范化 A11」。
+
+#### 6.9.5 错误与降级
+
+| 情况 | 处理 |
+|---|---|
+| 插件重复名称 / 缺方法 | 注册失败，控制台列出错误插件名与来源，不影响其他插件 |
+| `decode_logic` 抛异常 | 捕获到 `DecoderResult.errors`，结论 `INCONCLUSIVE`，不崩溃 |
+| 参数校验失败 | 界面按钮禁用并标红字段；CLI 非零退出并列出字段 |
+| `scope_bus` 未声明 | 只跑引擎 R，报告注明「引擎 S 跳过：解析器不支持」 |
+| 插件版本变化 | `result.json` 记录版本；报告可提示与上次结果版本不同 |
 
 ---
 
@@ -888,12 +1102,17 @@ A1 与 A11 必须从同一个字节开始比较，否则会整帧错位、全部
 | ★ 11 | 接入方式切换 | 下拉切到串口 / 网络 / USB 时，参数区正确显隐（USB 再分 CDC / USBTMC / 厂商），必填项缺失时按钮禁用并给出原因 |
 | ★ 12 | 串口路径等价 | 界面与端点层重构后，原证据链 179 项测试与串口抓拍行为不变 |
 | ★ 13 | 网络路径闭环 | 本机回环模拟发送方，能采集事件与 A1、生成 A11 并给出 `PASS`；长度前缀定界下无粘包误判 |
-| ★ 14 | 接收方 VXI-11 | 在支持 LAN VXI-11 的设备上能连接并读取 RAW 波形；不支持时明确提示「未实测 / 不可用」而非静默 |
+| ★ 14 | 接收方 VXI-11 | 在支持 LAN VXI-11 的设备上能连接并读取 RAW 波形；连接失败时明确提示原因，不静默当作可用通道 |
 | ★ 15 | 两种触发不混淆 | 界面标题、配置段、API 中事件触发与示波器触发分别命名且各自生效 |
 | ★ 16 | 日志源三类可插拔 | 文本日志、测试向量文件、发送完成状态都能驱动同一条规则命中并触发抓拍；新增日志格式不改触发器 |
 | ★ 17 | 无文本日志降级 | 选择信号发生器 / USBTMC 时，界面提示发送完成状态或同步头触发，规则表失效有明确说明 |
+| ★ 18 | UART 内置化不改行为 | 包装成 `WaveformDecoder` 后，`consistency run --protocol uart` 的输出字段与改造前逐字段一致 |
+| ★ 19 | 第三方注册 | 一个外部包通过 entry point 注册后，界面下拉框出现该协议；未启用插件不加载、不执行 |
+| ★ 20 | 参数驱动展示 | 解析器声明的参数 schema 自动生成 Web 表单；缺少必填参数时按钮禁用并给出字段级提示 |
+| ★ 21 | 波形标注与帧表 | 历史波形解析后，画布显示 Annotation 轨道，帧表显示时间/值/状态；点击行定位到对应时间 |
+| ★ 22 | 协议段报告 | `result.json` / `report.html` 含解析器名/版本/来源、参数、帧统计与错误/告警；旧字段仍可被旧测试读取 |
 
-★ 为 v3 新增验收项。
+★ 为 v3 新增验收项；★18~★22 为 v3.3 P0 验收项，必须先于步骤 0.7/5/6/7 完成。
 
 ---
 
@@ -911,7 +1130,7 @@ A1 与 A11 必须从同一个字节开始比较，否则会整帧错位、全部
 | 设备并发访问导致服务崩溃或设备无响应 | 验证中断 | 所有设备操作放在同一把锁内 |
 | 复制第三方解码器代码 | 许可证冲突 | 默认不复制；需要复制时先确定本工程许可证 |
 | sigrok-cli 未安装或版本不同 | 外部引擎不可用 | 外部引擎为可选项，缺失时跳过并注明 |
-| ★ 本机 LAN VXI-11 未实测通 | 需求「接收方支持网络」无法验收 | 界面保留选项并标注「未实测」；先用 USB TMC 打通闭环，VXI-11 在支持设备上单独验证 |
+| ★ 本机 LAN VXI-11 连接失败原因不明确 | 需求「接收方支持网络」无法验收 | 上一版本已实测可用；失败时按 IP / 端口 / 固件 / VXI-11 服务逐项提示，不静默降级 |
 | ★ 旁路监听接线改变信号完整性 | 链路负载、电平变化导致 B1 失真 | 高阻探头、共地、必要时电平转换；接线方式写入报告 |
 | ★ 网络副本与电气输出不是同一份字节 | A1 与 B1 天然不一致，误报为链路误码 | 发送方固件保证「同一缓冲区双发」；或改用 `downlink` 模式；报告注明 A1 来源 |
 | ★ 文本日志格式多样（时间戳、编码、多行） | 解析错误导致事件漏检或误触发 | 日志源模块集中处理，行编码 / 时间戳可配置；解析失败记录原始行并告警 |
@@ -920,7 +1139,12 @@ A1 与 A11 必须从同一个字节开始比较，否则会整帧错位、全部
 | ★ USBTMC 拿不到文本日志 | 规则永远不命中，静默失效 | 界面按接口类型提示，日志源默认切「发送完成状态」 |
 | ★ 网络链路放大命中 → STOP 延迟 | freeze 预触发窗口不够，抓到帧尾或下一帧 | 实测延迟并增大时基；不满足时降级为同步头触发 |
 | ★ 重构 `CONSOLE_HTML` 再次引入 JS 转义错误 | 整个控制台按钮静默失效 | 沿用 `tests/test_console_html.py` 守卫，并扩展到新面板；`node --check` 与 Playwright 冒烟双重验证 |
-| ★ 一致性面板延后造成预期偏差 | 用户以为界面可直接验证 | 文档与界面明确「本版本只提供 CLI」，后续版本再加面板 |
+| ★ 一致性面板延后造成预期偏差 | 用户以为界面可直接验证 | 文档与界面明确「旧一致性面板仍延后」；v3.3 新增的是独立「协议解析」P0 面板（§4.5） |
+| ★ 插件接口设计不当导致每次新增协议都要改主流程 | P0 目标失败，第三方无法扩展 | 先冻结 `WaveformDecoder` / `DecodedFrame` / `Annotation` 契约，再写示例插件反向验证；`consistency.py` 禁止 import 具体协议模块 |
+| ★ 插件重复名称或接口不完整 | 应用启动失败或解析结果错乱 | 注册时校验唯一性与能力/方法匹配；失败插件隔离，错误列在 API 与报告中 |
+| ★ 进程内插件执行不可信代码 | 本地文件/命令被滥用 | 只加载白名单插件；不从网络下载；插件来源写入报告；提供禁用开关 |
+| ★ 插件 Error 导致整批数据丢失 | 报告无结论 | `decode_logic` 异常转 `DecoderResult.errors` 与 `INCONCLUSIVE`，不吞异常也不崩溃 |
+| ★ 非字节协议强行给出 PASS | 比对结论失真 | 无 `byte_compare`/`canonical_bytes` 时只允许 `INCONCLUSIVE`，报告说明原因 |
 
 ★ 为 v3 新增风险项。
 
@@ -938,6 +1162,8 @@ A1 与 A11 必须从同一个字节开始比较，否则会整帧错位、全部
 | 4 | 一致性验证面板 | **本版本不做界面**，只保留 CLI |
 | 5 | 接收方界面设计（v3.2） | **设计通过**，按 §4.5 接收方配置面板实施 |
 | 6 | 取数模式采样率默认值（v3.2） | `NORMal` 与 `RAW` **都默认取 DHO924S SDK 自身支持的最高采样率**，不是硬件 RAW 采样率；配置留空时由程序填入，两种模式共用该默认值（§6.1） |
+| 7 | 波形协议解析扩展（v3.3） | 当前仅 UART/RS232；新增第三方解析器插件接口 + Web 展示，并提升为 **P0 最高优先级**，执行顺序 8 → 0.7 → 5 → 6 → 7（§0.3、§5、§12） |
+| 8 | LAN VXI-11 文案（v3.3） | 上一版本已实测可用，当前实现未改；界面与文档去掉「未实测」标记（§6.8） |
 
 ### 10.2 剩余待确认（不影响步骤 0 开工）
 
@@ -976,9 +1202,11 @@ A1 与 A11 必须从同一个字节开始比较，否则会整帧错位、全部
 | 2 | 完成 | `uart_replay.py` 扩展校验位、帧/校验错误事件、每字节时间范围与位位置；`bus_events_to_records()` 统一内置解码器输出；双引擎分歧判 `INCONCLUSIVE` |
 | 3 | 完成 | `golden.py` + `consistency.py`：A1 加载 / 可复现测试向量、同步头对齐、`difflib` 逐字节比对、`PASS/FAIL/INCONCLUSIVE` 与四类差异 |
 | 4 | 完成 | `consistency_report.py` + CLI `consistency run/report`：结果写入 `captures/consistency/<会话>/`，输出 `result.json` 与离线 `report.html` |
-| 0.7、5、6、7 | 待做 | 真机端到端联调；sigrok 可选引擎；I2C/SPI/CAN/LIN 多协议；证据链接入 |
+| 0.7、6、7 | 待做，优先级低于步骤 8 | 真机端到端联调；I2C/SPI/CAN/LIN 多协议；证据链接入 |
+| **5（插件形式）** | **已完成（2026-12-11）** | sigrok-cli 外部引擎：`examples/decoders/sigrok_bridge.py`，VCD 导出 + 子进程调用 + 注解解析 + 缺失降级；8 项测试（VCD 格式/时基/解析/降级/发现/无白名单/端到端假 CLI/本地加载回归）|
+| **8（P0）** | **已完成（2026-12-11）** | 第三方协议解析器插件化与展示：§4.8 / §5 步骤 8 / §6.9。新增 `decoder_api.py`（数据类/能力/注册表/entry point + 本地目录发现）、`uart_decoder.py`（内置适配）、`decoder_service.py`（离线 preview/run）；`consistency.py` 改为按名称取解析器且旧字段逐字段不变；`config.py` 增 `[decode]`；CLI 增 `--decoder/--decoder-param`（`--protocol uart` 兼容）；报告增协议段；HTTP 增 `/api/v1/decoders` 与 `/api/v1/decode/config\|preview\|run\|sessions`；Web 面板含动态参数表单/标注轨道/帧表/点击定位；Modbus RTU 示例插件（README + 7 项测试）。已解除对 0.7/5/6/7 的阻塞 |
 
-验收：全量 **251 passed**；`tests/test_console_html.py` 在存在 `node` 时执行 `node --check` 且通过。LAN VXI-11 与 SDK 最高采样率实测值仍按 §10.3 待设备确认。
+验收：全量 **270 passed**；`tests/test_console_html.py` 在存在 `node` 时执行 `node --check` 且通过。步骤 8 的 8.1~8.9 完成定义已达成：界面可选已注册解析器、填参数、对历史波形解析并看到标注与帧表；Modbus RTU 第三方插件经本地目录发现注册成功、中文标签与 CRC 错误状态在帧表可见（截图 `captures/ui_decode_panel.png`）。LAN VXI-11 上一版本已实测通过，SDK 最高采样率实测值仍按 §10.3 待设备确认。
 
 ## 11. 参考链接
 

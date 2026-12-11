@@ -257,6 +257,17 @@ class ReceiverConfig:
 
 
 @dataclass
+class DecodeConfig:
+    """``[decode]``: protocol decoder selection and plugin discovery (plan3 §6.9.3)."""
+
+    protocol: str = "uart"          # legacy alias kept for old config files
+    decoder: str = "uart"           # primary field (v3.3)
+    params: dict[str, Any] = field(default_factory=dict)
+    plugin_dirs: list[str] = field(default_factory=list)
+    enabled_plugins: list[str] = field(default_factory=list)
+
+
+@dataclass
 class Config:
     connection: ConnectionConfig = field(default_factory=ConnectionConfig)
     trigger: TriggerConfig = field(default_factory=TriggerConfig)
@@ -270,6 +281,7 @@ class Config:
     serial: SerialConfig = field(default_factory=SerialConfig)
     sender: SenderConfig = field(default_factory=SenderConfig)
     receiver: ReceiverConfig = field(default_factory=ReceiverConfig)
+    decode: DecodeConfig = field(default_factory=DecodeConfig)
 
 
 def _build(cls, data: dict[str, Any], section: str):
@@ -447,6 +459,15 @@ def load_config(path: str | Path) -> Config:
     if storage.format.lower() not in ("csv", "json", "tsv"):
         raise ConfigError(f"[storage] format must be csv, json or tsv, got {storage.format!r}")
 
+    # ---- plan3 v3.3 [decode] ---------------------------------------
+    decode_raw = section("decode")
+    decode_data = dict(decode_raw)
+    # Legacy ``protocol`` from older configs acts as the decoder name unless
+    # the explicit ``decoder`` key is present.
+    if "decoder" not in decode_data and "protocol" in decode_data:
+        decode_data["decoder"] = decode_data["protocol"]
+    decode = _build(DecodeConfig, decode_data, "decode")
+
     return Config(
         connection=_build(ConnectionConfig, conn_data, "connection"),
         trigger=trigger,
@@ -460,4 +481,5 @@ def load_config(path: str | Path) -> Config:
         serial=_build(SerialConfig, serial_data, "serial"),
         sender=sender,
         receiver=receiver,
+        decode=decode,
     )
