@@ -1308,7 +1308,13 @@ CONSOLE_HTML = """<!doctype html>
  .dot{width:9px;height:9px;border-radius:50%;background:#8b949e}
  .dot.on{background:#3fb950}
  .metric{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#7ee787;background:#0d1117;border:1px solid #30363d;border-radius:12px;padding:3px 9px;white-space:nowrap}
- main{display:grid;grid-template-columns:minmax(560px,1fr) 330px;gap:14px;padding:14px}
+ main{display:grid;grid-template-columns:minmax(560px,1fr) 8px 330px;gap:8px;padding:14px;align-items:start}
+ .vsplit{cursor:col-resize;background:#21262d;border:1px solid #30363d;border-radius:4px;
+  min-height:420px;position:relative;touch-action:none;transition:background .15s}
+ .vsplit:hover,.vsplit.dragging{background:#1f6feb;border-color:#1f6feb}
+ .vsplit::after{content:'⋮';position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);
+  color:#8b949e;font-size:14px;pointer-events:none}
+ .vsplit:hover::after,.vsplit.dragging::after{color:#fff}
  .card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px}
  .card h2{font-size:13px;margin:0 0 10px;color:#8b949e;font-weight:600;text-transform:uppercase;letter-spacing:.4px}
  img{width:100%;border-radius:6px;background:#000;display:block}
@@ -1367,7 +1373,68 @@ CONSOLE_HTML = """<!doctype html>
 <span class="metric" id="bw" title="最近 5 秒 SCPI 载荷平均传输速率">带宽 —</span>
 <span id="idn" style="font-size:12px;color:#8b949e"></span></header>
 <main>
- <div>
+ <div id="leftPane">
+  <div class="card" id="receiverCard"><h2>接收方配置</h2>
+   <div class="secTitle">设备连接（示波器 / USB TMC 或 LAN VXI-11）</div>
+   <div class="row">
+    <select id="connMode"><option value="auto">auto</option><option value="usb">USB TMC</option><option value="vxi11">LAN VXI-11（未实测）</option><option value="lan_socket">LAN Socket（兼容备选）</option></select>
+    <input id="connIp" placeholder="示波器 IP，如 192.168.1.100">
+   </div>
+   <div class="row">
+    <input id="connPort" type="number" value="5025" title="SCPI socket 端口">
+    <input id="connVid" value="0x1AB1" title="USB VID">
+    <input id="connPid" value="0x044C" title="USB PID">
+   </div>
+   <div class="row"><button onclick="listConnections()">扫描设备</button><button class="primary" onclick="applyConnection()">应用并连接</button><button onclick="resetUsb()" title="释放并重新打开 USB 设备句柄，清除停滞的 Bulk 管道">USB 复位</button><span id="usbState" class="usbChip" title="USB 设备句柄当前归属，由 GET /api/v1/usb/diagnostics 得出">USB —</span></div>
+   <pre id="connOut">未连接。选择 USB 或填写 IP 后点「应用并连接」。</pre>
+   <div class="secTitle">触发设置（接收方 / 示波器）</div>
+   <label>触发源</label><select id="source"><option>CHANnel1</option><option>CHANnel2</option><option>CHANnel3</option><option>CHANnel4</option></select>
+   <label>边沿</label><select id="slope"><option>POSitive</option><option>NEGative</option><option>RFALl</option></select>
+   <label>电平 (V)</label><input id="level" type="number" step="0.1" value="1.0">
+   <label>扫描方式</label><select id="sweep"><option>AUTO</option><option>NORMal</option><option>SINGle</option></select>
+   <button onclick="setTrigger()">应用触发设置</button>
+   <button onclick="fire()">强制触发</button>
+   <button class="primary" onclick="waitTrigger()">等待触发并截图</button>
+   <pre id="trigOut"></pre>
+  </div>
+
+  <div class="card"><h2>屏幕预览 / 波形数据</h2>
+   <div class="tabs"><button id="tabShot" class="sel" onclick="switchTab('shot')">屏幕截图</button><button id="tabWave" onclick="switchTab('wave')">波形数据</button></div>
+   <div id="shotPane"><img id="preview" alt="preview">
+    <button class="primary" onclick="refresh()">刷新预览</button></div>
+   <div id="wavePane" style="display:none">
+    <div class="chbox" id="chPick">
+     <label><input type="checkbox" id="ch1" checked> CH1（黄）</label>
+     <label><input type="checkbox" id="ch2"> CH2（蓝）</label>
+     <label><input type="checkbox" id="ch3"> CH3（紫）</label>
+     <label><input type="checkbox" id="ch4"> CH4（青）</label>
+     <label><input type="checkbox" id="chm1"> MATH1</label>
+    </div>
+    <div class="row">
+     <input id="wvPoints" type="number" value="4000" min="100" max="50000" title="NORMal 预览点数">
+     <button onclick="loadWavePreview()">读取当前波形</button>
+     <button onclick="resumeRun()">恢复采集 RUN</button>
+    </div>
+    <canvas id="waveCanvas" tabindex="0"></canvas>
+    <div class="readout" id="wvReadout">未加载波形。点击「读取当前波形」或「外部停止并快照」。</div>
+    <div class="hint">鼠标拖动平移 · 滚轮缩放 · 方向键移动光标 · Shift+方向键单步 · +/- 缩放 · Home/End 跳到两端</div>
+    <div class="row">
+     <button class="warn" onclick="waveExternalStop()">外部停止并快照</button>
+     <button onclick="waveSnapshot()">保存当前波形</button>
+     <button onclick="saveCursorSample()">保存光标采样点</button>
+    </div>
+    <div class="row">
+     <button onclick="wavePan(-0.1)">← 前移</button><button onclick="wavePan(0.1)">后移 →</button>
+     <button onclick="waveZoomFactor(0.6)">放大</button><button onclick="waveZoomFactor(1.6)">缩小</button>
+     <button onclick="waveReset()">复位</button>
+    </div>
+    <div class="row"><label>历史会话（含快照与录屏会话的波形；选中即叠加该会话全部通道，顶部通道框可再筛选）</label><select id="sessionSel" onchange="loadSession()"><option value="">— 加载中 —</option></select><button onclick="refreshSnaps(true)">刷新列表</button></div>
+    <pre id="wvMsg"></pre>
+   </div>
+  </div>
+ </div>
+ <div id="vsplit" class="vsplit" title="拖动调整左右栏宽度（双击恢复默认）"></div>
+ <div id="rightPane">
   <div class="card" id="senderCard"><h2>发送方配置（事件触发配置）</h2>
    <div class="row">
     <div><label>设备类型</label><select id="sdDeviceType" onchange="updateSenderVisibility()"><option value="embedded">嵌入式设备</option><option value="generator">信号发生器</option></select></div>
@@ -1449,55 +1516,7 @@ CONSOLE_HTML = """<!doctype html>
    <pre id="sdEndpointState">端点状态：串口 / 未启动</pre>
    <pre id="syncOut">未启动。配置规则后点「启动联动」。</pre>
   </div>
-  <div class="card"><h2>屏幕预览 / 波形数据</h2>
-   <div class="tabs"><button id="tabShot" class="sel" onclick="switchTab('shot')">屏幕截图</button><button id="tabWave" onclick="switchTab('wave')">波形数据</button></div>
-   <div id="shotPane"><img id="preview" alt="preview">
-    <button class="primary" onclick="refresh()">刷新预览</button></div>
-   <div id="wavePane" style="display:none">
-    <div class="chbox" id="chPick">
-     <label><input type="checkbox" id="ch1" checked> CH1（黄）</label>
-     <label><input type="checkbox" id="ch2"> CH2（蓝）</label>
-     <label><input type="checkbox" id="ch3"> CH3（紫）</label>
-     <label><input type="checkbox" id="ch4"> CH4（青）</label>
-     <label><input type="checkbox" id="chm1"> MATH1</label>
-    </div>
-    <div class="row">
-     <input id="wvPoints" type="number" value="4000" min="100" max="50000" title="NORMal 预览点数">
-     <button onclick="loadWavePreview()">读取当前波形</button>
-     <button onclick="resumeRun()">恢复采集 RUN</button>
-    </div>
-    <canvas id="waveCanvas" tabindex="0"></canvas>
-    <div class="readout" id="wvReadout">未加载波形。点击「读取当前波形」或「外部停止并快照」。</div>
-    <div class="hint">鼠标拖动平移 · 滚轮缩放 · 方向键移动光标 · Shift+方向键单步 · +/- 缩放 · Home/End 跳到两端</div>
-    <div class="row">
-     <button class="warn" onclick="waveExternalStop()">外部停止并快照</button>
-     <button onclick="waveSnapshot()">保存当前波形</button>
-     <button onclick="saveCursorSample()">保存光标采样点</button>
-    </div>
-    <div class="row">
-     <button onclick="wavePan(-0.1)">← 前移</button><button onclick="wavePan(0.1)">后移 →</button>
-     <button onclick="waveZoomFactor(0.6)">放大</button><button onclick="waveZoomFactor(1.6)">缩小</button>
-     <button onclick="waveReset()">复位</button>
-    </div>
-    <div class="row"><label>历史会话（含快照与录屏会话的波形；选中即叠加该会话全部通道，顶部通道框可再筛选）</label><select id="sessionSel" onchange="loadSession()"><option value="">— 加载中 —</option></select><button onclick="refreshSnaps(true)">刷新列表</button></div>
-    <pre id="wvMsg"></pre>
-   </div>
-  </div>
- </div>
- <div>
-  <div class="card" id="receiverCard"><h2>接收方配置</h2>
-   <div class="secTitle">设备连接（示波器 / USB TMC 或 LAN VXI-11）</div>
-   <div class="row">
-    <select id="connMode"><option value="auto">auto</option><option value="usb">USB TMC</option><option value="vxi11">LAN VXI-11（未实测）</option><option value="lan_socket">LAN Socket（兼容备选）</option></select>
-    <input id="connIp" placeholder="示波器 IP，如 192.168.1.100">
-   </div>
-   <div class="row">
-    <input id="connPort" type="number" value="5025" title="SCPI socket 端口">
-    <input id="connVid" value="0x1AB1" title="USB VID">
-    <input id="connPid" value="0x044C" title="USB PID">
-   </div>
-   <div class="row"><button onclick="listConnections()">扫描设备</button><button class="primary" onclick="applyConnection()">应用并连接</button><button onclick="resetUsb()" title="释放并重新打开 USB 设备句柄，清除停滞的 Bulk 管道">USB 复位</button><span id="usbState" class="usbChip" title="USB 设备句柄当前归属，由 GET /api/v1/usb/diagnostics 得出">USB —</span></div>
-   <pre id="connOut">未连接。选择 USB 或填写 IP 后点「应用并连接」。</pre>
+  <div class="card" id="recordCard"><h2>录制 / 回放（接收方）</h2>
    <div class="secTitle">采集 / 录制</div>
    <div class="row"><div><label>间隔 (ms)</label><input id="interval" type="number" value="500"></div>
    <div><label>时长 (s)</label><input id="duration" type="number" value="10"></div></div>
@@ -1522,16 +1541,8 @@ CONSOLE_HTML = """<!doctype html>
    <label>回放会话</label><select id="replaySession"><option value="">— 加载中 —</option></select>
    <div class="row"><button onclick="openReplay()">▶ 回放</button><button onclick="refreshReplaySessions()">刷新列表</button></div>
    <pre id="replayOut"></pre>
-   <div class="secTitle">触发设置（接收方 / 示波器）</div>
-   <label>触发源</label><select id="source"><option>CHANnel1</option><option>CHANnel2</option><option>CHANnel3</option><option>CHANnel4</option></select>
-   <label>边沿</label><select id="slope"><option>POSitive</option><option>NEGative</option><option>RFALl</option></select>
-   <label>电平 (V)</label><input id="level" type="number" step="0.1" value="1.0">
-   <label>扫描方式</label><select id="sweep"><option>AUTO</option><option>NORMal</option><option>SINGle</option></select>
-   <button onclick="setTrigger()">应用触发设置</button>
-   <button onclick="fire()">强制触发</button>
-   <button class="primary" onclick="waitTrigger()">等待触发并截图</button>
-   <pre id="trigOut"></pre>
   </div>
+
   <div class="card"><h2>文件</h2><pre id="files"></pre></div>
  </div>
 </main>
@@ -2220,6 +2231,40 @@ refreshReplaySessions();
 syncRecordState();
 refreshSnaps(true);
 window.addEventListener('resize',()=>{if(currentTab==='wave'){drawWave();}});
+// Draggable left/right splitter. Persist width so the layout survives reload.
+(function(){
+ const bar=document.getElementById('vsplit'),mainEl=document.querySelector('main');
+ if(!bar||!mainEl)return;
+ const KEY='dho.layout.leftWidth';
+ const saved=parseInt(localStorage.getItem(KEY)||'',10);
+ if(saved>320&&saved<window.innerWidth-300)mainEl.style.gridTemplateColumns=saved+'px 8px 330px';
+ let dragging=false;
+ bar.addEventListener('mousedown',e=>{
+  dragging=true;bar.classList.add('dragging');e.preventDefault();
+  document.body.style.cursor='col-resize';document.body.style.userSelect='none';
+ });
+ window.addEventListener('mousemove',e=>{
+  if(!dragging)return;
+  const r=mainEl.getBoundingClientRect();
+  let w=e.clientX-r.left-8;
+  w=Math.max(320,Math.min(r.width-300,w));
+  mainEl.style.gridTemplateColumns=Math.round(w)+'px 8px 330px';
+ });
+ window.addEventListener('mouseup',()=>{
+  if(!dragging)return;
+  dragging=false;bar.classList.remove('dragging');
+  document.body.style.cursor='';document.body.style.userSelect='';
+  const w=parseInt(getComputedStyle(mainEl).gridTemplateColumns,10);
+  if(w)localStorage.setItem(KEY,String(w));
+ });
+ bar.addEventListener('dblclick',()=>{
+  mainEl.style.removeProperty('grid-template-columns');localStorage.removeItem(KEY);
+ });
+ window.addEventListener('resize',()=>{
+  const w=parseInt(localStorage.getItem(KEY)||'',10);
+  if(w&&w>window.innerWidth-300)mainEl.style.removeProperty('grid-template-columns');
+ });
+})();
 // Replay hover: sample values while paused (or playing) without re-fetching.
 (function(){
  const cv=document.getElementById('replayCanvas');

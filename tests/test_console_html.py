@@ -184,3 +184,46 @@ def test_replay_hover_readout_uses_matching_channel_colours():
     assert "Math.round(x/cv.width*(s.times.length-1))" in CONSOLE_HTML
     assert "'<div style=\"color:'+col+'\">'" in CONSOLE_HTML
     assert "v.toFixed(4)" in CONSOLE_HTML
+
+
+def test_layout_matches_previous_version_with_draggable_splitter():
+    """Left = receiver + preview, right = sender + record + files.
+
+    Match v1.0's arrangement: device/preview on the left, all sender-side
+    config (event trigger, rule engine) plus record/files in the right
+    sidebar, with a draggable boundary.
+    """
+    from dho_capture.server import CONSOLE_HTML
+
+    left_start = CONSOLE_HTML.index('id="leftPane"')
+    splitter = CONSOLE_HTML.index('id="vsplit"')
+    right_start = CONSOLE_HTML.index('id="rightPane"')
+    assert left_start < splitter < right_start
+
+    sender = CONSOLE_HTML.index('id="senderCard"')
+    preview = CONSOLE_HTML.index('屏幕预览 / 波形数据')
+    receiver = CONSOLE_HTML.index('id="receiverCard"')
+    record = CONSOLE_HTML.index('id="recordCard"')
+    files = CONSOLE_HTML.index('id="files"')
+    assert sender > splitter and preview < splitter
+    assert receiver < splitter and record > splitter and files > splitter
+    assert receiver < preview < splitter < sender < record < files
+
+    assert 'grid-template-columns:minmax(560px,1fr) 8px 330px' in CONSOLE_HTML
+    assert "bar.addEventListener('mousedown'" in CONSOLE_HTML
+    assert "localStorage.setItem(KEY" in CONSOLE_HTML
+    assert "gridTemplateColumns=Math.round(w)+'px 8px 330px'" in CONSOLE_HTML
+    assert "bar.addEventListener('dblclick'" in CONSOLE_HTML
+
+
+def test_main_has_exactly_three_columns_without_stray_div():
+    """A leftover empty div would occupy the splitter column and push the
+    right pane out of view; assert no such stray element remains."""
+    import re
+    from dho_capture.server import CONSOLE_HTML
+
+    main = re.search(r"<main>(.*?)</main>", CONSOLE_HTML, re.S).group(1)
+    ids = re.findall(r'id="(leftPane|vsplit|rightPane)"', main)
+    assert ids == ["leftPane", "vsplit", "rightPane"]
+    # the stray element was literally an empty <div> between the two panes
+    assert not re.search(r"</div>\s*<div>\s*</div>\s*<div id=\"vsplit\"", main)
