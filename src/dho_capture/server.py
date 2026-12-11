@@ -1346,6 +1346,9 @@ CONSOLE_HTML = """<!doctype html>
  .chbox label{margin:0;white-space:nowrap;color:#e6edf3}
  .chbox input{width:auto}
  .ruleHead,.ruleRow{display:grid;grid-template-columns:58px 86px minmax(60px,1fr) 22px;gap:4px;align-items:center;margin:5px 0}
+ .triggerGrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+ .triggerGrid>div{min-width:0}.triggerGrid label{margin:0 0 3px;white-space:nowrap}
+ .triggerGrid input,.triggerGrid select{min-width:0;font-size:11px;padding:5px}
  .ruleHead{font-size:10px;color:#8b949e;margin:8px 0 2px}
  .ruleRow input,.ruleRow select{min-width:0;width:100%;font-size:11px;padding:4px}
  .ruleRow button{width:22px;margin:0;padding:3px 0}
@@ -1377,7 +1380,7 @@ CONSOLE_HTML = """<!doctype html>
   <div class="card" id="receiverCard"><h2>接收方配置</h2>
    <div class="secTitle">设备连接（示波器 / USB TMC 或 LAN VXI-11）</div>
    <div class="row">
-    <select id="connMode"><option value="auto">auto</option><option value="usb">USB TMC</option><option value="vxi11">LAN VXI-11（未实测）</option><option value="lan_socket">LAN Socket（兼容备选）</option></select>
+    <select id="connMode"><option value="auto">auto</option><option value="usb">USB TMC</option><option value="vxi11">LAN VXI-11</option><option value="lan_socket">LAN Socket（兼容备选）</option></select>
     <input id="connIp" placeholder="示波器 IP，如 192.168.1.100">
    </div>
    <div class="row">
@@ -1388,13 +1391,13 @@ CONSOLE_HTML = """<!doctype html>
    <div class="row"><button onclick="listConnections()">扫描设备</button><button class="primary" onclick="applyConnection()">应用并连接</button><button onclick="resetUsb()" title="释放并重新打开 USB 设备句柄，清除停滞的 Bulk 管道">USB 复位</button><span id="usbState" class="usbChip" title="USB 设备句柄当前归属，由 GET /api/v1/usb/diagnostics 得出">USB —</span></div>
    <pre id="connOut">未连接。选择 USB 或填写 IP 后点「应用并连接」。</pre>
    <div class="secTitle">触发设置（接收方 / 示波器）</div>
-   <label>触发源</label><select id="source"><option>CHANnel1</option><option>CHANnel2</option><option>CHANnel3</option><option>CHANnel4</option></select>
-   <label>边沿</label><select id="slope"><option>POSitive</option><option>NEGative</option><option>RFALl</option></select>
-   <label>电平 (V)</label><input id="level" type="number" step="0.1" value="1.0">
-   <label>扫描方式</label><select id="sweep"><option>AUTO</option><option>NORMal</option><option>SINGle</option></select>
-   <button onclick="setTrigger()">应用触发设置</button>
-   <button onclick="fire()">强制触发</button>
-   <button class="primary" onclick="waitTrigger()">等待触发并截图</button>
+   <div class="triggerGrid">
+    <div><label>触发源</label><select id="source"><option>CHANnel1</option><option>CHANnel2</option><option>CHANnel3</option><option>CHANnel4</option></select></div>
+    <div><label>边沿</label><select id="slope"><option>POSitive</option><option>NEGative</option><option>RFALl</option></select></div>
+    <div><label>电平 (V)</label><input id="level" type="number" step="0.1" value="1.0"></div>
+    <div><label>扫描方式</label><select id="sweep"><option>AUTO</option><option>NORMal</option><option>SINGle</option></select></div>
+   </div>
+   <div class="row"><button onclick="setTrigger()">应用触发设置</button><button onclick="fire()">强制触发</button><button class="primary" onclick="waitTrigger()">等待触发并截图</button></div>
    <pre id="trigOut"></pre>
   </div>
 
@@ -2231,38 +2234,43 @@ refreshReplaySessions();
 syncRecordState();
 refreshSnaps(true);
 window.addEventListener('resize',()=>{if(currentTab==='wave'){drawWave();}});
-// Draggable left/right splitter. Persist width so the layout survives reload.
+// Draggable left/right splitter. The right pane takes the remaining width,
+// so dragging this one boundary resizes both sides together.
 (function(){
  const bar=document.getElementById('vsplit'),mainEl=document.querySelector('main');
  if(!bar||!mainEl)return;
- const KEY='dho.layout.leftWidth';
+ const KEY='dho.layout.leftWidth',MIN_LEFT=320,MIN_RIGHT=300,BAR=8,GAP=8;
+ const leftWidth=()=>parseInt(getComputedStyle(mainEl).gridTemplateColumns,10);
+ const clamp=w=>{
+  const cs=getComputedStyle(mainEl);
+  const contentW=mainEl.clientWidth-parseFloat(cs.paddingLeft)-parseFloat(cs.paddingRight);
+  const maxLeft=Math.max(MIN_LEFT,contentW-BAR-2*GAP-MIN_RIGHT);
+  return Math.round(Math.max(MIN_LEFT,Math.min(w,maxLeft)));
+ };
+ const apply=w=>{mainEl.style.gridTemplateColumns=clamp(w)+'px '+BAR+'px auto';};
  const saved=parseInt(localStorage.getItem(KEY)||'',10);
- if(saved>320&&saved<window.innerWidth-300)mainEl.style.gridTemplateColumns=saved+'px 8px 330px';
- let dragging=false;
+ if(saved)apply(saved);
+ let dragging=false,startX=0,startLeft=0;
  bar.addEventListener('mousedown',e=>{
-  dragging=true;bar.classList.add('dragging');e.preventDefault();
+  dragging=true;startX=e.clientX;startLeft=clamp(leftWidth()||MIN_LEFT);
+  bar.classList.add('dragging');e.preventDefault();
   document.body.style.cursor='col-resize';document.body.style.userSelect='none';
  });
  window.addEventListener('mousemove',e=>{
   if(!dragging)return;
-  const r=mainEl.getBoundingClientRect();
-  let w=e.clientX-r.left-8;
-  w=Math.max(320,Math.min(r.width-300,w));
-  mainEl.style.gridTemplateColumns=Math.round(w)+'px 8px 330px';
+  apply(startLeft+(e.clientX-startX));
  });
  window.addEventListener('mouseup',()=>{
   if(!dragging)return;
   dragging=false;bar.classList.remove('dragging');
   document.body.style.cursor='';document.body.style.userSelect='';
-  const w=parseInt(getComputedStyle(mainEl).gridTemplateColumns,10);
-  if(w)localStorage.setItem(KEY,String(w));
+  const w=leftWidth();if(w)localStorage.setItem(KEY,String(w));
  });
  bar.addEventListener('dblclick',()=>{
   mainEl.style.removeProperty('grid-template-columns');localStorage.removeItem(KEY);
  });
  window.addEventListener('resize',()=>{
-  const w=parseInt(localStorage.getItem(KEY)||'',10);
-  if(w&&w>window.innerWidth-300)mainEl.style.removeProperty('grid-template-columns');
+  const w=parseInt(localStorage.getItem(KEY)||'',10);if(w)apply(w);
  });
 })();
 // Replay hover: sample values while paused (or playing) without re-fetching.

@@ -212,8 +212,25 @@ def test_layout_matches_previous_version_with_draggable_splitter():
     assert 'grid-template-columns:minmax(560px,1fr) 8px 330px' in CONSOLE_HTML
     assert "bar.addEventListener('mousedown'" in CONSOLE_HTML
     assert "localStorage.setItem(KEY" in CONSOLE_HTML
-    assert "gridTemplateColumns=Math.round(w)+'px 8px 330px'" in CONSOLE_HTML
+    assert "mainEl.style.gridTemplateColumns=clamp(w)+'px '+BAR+'px auto'" in CONSOLE_HTML
     assert "bar.addEventListener('dblclick'" in CONSOLE_HTML
+
+
+def test_trigger_settings_are_compact_and_vxi11_has_no_untested_label():
+    from dho_capture.server import CONSOLE_HTML
+
+    assert '.triggerGrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))' in CONSOLE_HTML
+    for field in ('id="source"', 'id="slope"', 'id="level"', 'id="sweep"'):
+        assert field in CONSOLE_HTML
+        assert CONSOLE_HTML.index(field) < CONSOLE_HTML.index('id="trigOut"')
+    assert 'value="vxi11">LAN VXI-11<' in CONSOLE_HTML
+    assert '未实测' not in CONSOLE_HTML
+    trigger_buttons = (
+        '<div class="row"><button onclick="setTrigger()">应用触发设置</button>'
+        '<button onclick="fire()">强制触发</button>'
+        '<button class="primary" onclick="waitTrigger()">等待触发并截图</button></div>'
+    )
+    assert trigger_buttons in CONSOLE_HTML
 
 
 def test_main_has_exactly_three_columns_without_stray_div():

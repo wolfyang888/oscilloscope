@@ -14,6 +14,7 @@
 - WorkBuddy 内置 Python 3.13.12 的 pip 因代理 SSL 握手失败无法联网装包；本机 `/d/python/python` 的 pip 可联网（2026-12-08 验证可下载 pyvisa-py）。
 - 项目测试命令：`cd D:/work/code/gitee/oscilloscope && /d/python/python -m pytest -q`
 - CLI 运行：`PYTHONPATH=src /d/python/python -m dho_capture ...`
+- 修改 `src/dho_capture/server.py` 后重启控制台前，先删 `src/dho_capture/__pycache__/server.cpython-312.pyc` 或用 `python -B` 启动；实测出现过 pyc 未失效导致页面仍返回旧 HTML。
 
 ## 项目状态
 
