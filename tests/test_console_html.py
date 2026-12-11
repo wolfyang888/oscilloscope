@@ -141,3 +141,18 @@ def test_session_dropdown_uses_replay_session_names():
     assert "session_[^/]+" in CONSOLE_HTML
     assert "m[1]+' 帧'" in CONSOLE_HTML
     assert "含快照与录屏会话的波形" in CONSOLE_HTML
+
+
+def test_replay_hover_readout_uses_matching_channel_colours():
+    """Paused replay must show per-channel values in the trace's own colour."""
+    from dho_capture.server import CONSOLE_HTML
+
+    assert 'id="replayCanvasWrap"' in CONSOLE_HTML
+    assert 'id="replayHover"' in CONSOLE_HTML
+    # Hover only repaints cached series; it never re-fetches the CSV.
+    assert "cv.addEventListener('mousemove'" in CONSOLE_HTML
+    assert "paintReplayWave(Math.round(e.clientX-r.left))" in CONSOLE_HTML
+    assert "const v=s.voltages[i],col=colorOf(s.channel,si);" in CONSOLE_HTML
+    assert "Math.round(x/cv.width*(s.times.length-1))" in CONSOLE_HTML
+    assert "'<div style=\"color:'+col+'\">'" in CONSOLE_HTML
+    assert "v.toFixed(4)" in CONSOLE_HTML

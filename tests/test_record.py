@@ -61,9 +61,12 @@ def test_record_screen_captures_waveforms_alongside_frames(tmp_path):
             assert (session / w["file"]).stat().st_size > 0
             assert w["points"] == 64
 
-    csvs = sorted(p.name for p in (session / "waveforms").glob("*.csv"))
+    csvs = sorted(p.name for p in session.glob("frame_*.csv"))
     assert len(csvs) == 4
-    assert csvs[0].startswith("wave_000001_")
+    assert csvs[0] == "frame_000001_ch1.csv"
+    # Screenshot and waveform of a frame share the same number and directory.
+    assert (session / "frame_000001.png").exists()
+    assert (session / "frame_000001_ch1.csv").exists()
 
 
 def test_record_screen_waveform_only_without_screenshot(tmp_path):
@@ -91,9 +94,9 @@ def test_record_screen_waveform_only_without_screenshot(tmp_path):
         assert len(frame["waveforms"]) == 2
         for w in frame["waveforms"]:
             assert (session / w["file"]).exists()
-    csvs = sorted(p.name for p in (session / "waveforms").glob("*.csv"))
+    csvs = sorted(p.name for p in session.glob("frame_*.csv"))
     assert len(csvs) == 6
-    assert csvs[0].startswith("wave_000001_")
+    assert csvs[0].startswith("frame_000001_")
 
 
 def test_record_screen_waveform_only_continues_seq(tmp_path):
@@ -104,10 +107,10 @@ def test_record_screen_waveform_only_continues_seq(tmp_path):
                   waveform_points=16, capture_screen=False)
     record_screen(scope, session, max_frames=2, **kwargs)
     record_screen(scope, session, max_frames=2, **kwargs)
-    csvs = sorted(p.name for p in (session / "waveforms").glob("*.csv"))
+    csvs = sorted(p.name for p in session.glob("frame_*.csv"))
     assert len(csvs) == 4
-    assert csvs[0] == "wave_000001_ch1.csv"
-    assert csvs[-1] == "wave_000004_ch1.csv"
+    assert csvs[0] == "frame_000001_ch1.csv"
+    assert csvs[-1] == "frame_000004_ch1.csv"
 
 
 def test_record_screen_waveform_failure_keeps_screenshot(tmp_path):
@@ -249,4 +252,4 @@ def test_record_screen_keeps_waveform_when_screenshot_fails(tmp_path):
     assert all(f["file"] is None for f in data["frames"])
     assert all(f["waveforms"] for f in data["frames"])
     assert any("screen" in e for e in data["errors"])
-    assert sorted(p.name for p in (session / "waveforms").glob("*.csv"))
+    assert sorted(p.name for p in session.glob("frame_*.csv"))

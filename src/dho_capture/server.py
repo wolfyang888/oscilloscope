@@ -1179,7 +1179,7 @@ class ScopeService:
 
         The two live in different places: direct snapshots are tracked in
         ``waveforms/waveform_index.json``, while ``record_screen()`` writes CSVs
-        straight into ``captures/session_*/waveforms/``.  Exposing both here lets
+        next to the screenshots in ``captures/session_*/``.  Exposing both here lets
         the waveform page load any frame of a recorded session, using the same
         ``session_YYYYMMDD_HHMMSS`` name as the replay panel.
         """
@@ -1209,7 +1209,7 @@ class ScopeService:
                         "xincrement": wave.get("xincrement", 0),
                         # One dropdown entry per recorded frame: selecting it
                         # overlays all channels captured in that frame.
-                        "group": f"{session_name}/frame_{seq:04d}",
+                        "group": f"{session_name}/frame_{seq:06d}",
                         "session": session_name,
                         "frame": seq,
                         "source": "recorded_session",
@@ -1329,6 +1329,8 @@ CONSOLE_HTML = """<!doctype html>
  .overlay.on{display:flex}
  .overlay img{width:auto;max-width:min(94vw,1100px);max-height:70vh;object-fit:contain;border-radius:6px}
  .overlay canvas{width:min(94vw,1100px);height:60vh;background:#0d1117;border:1px solid #30363d;border-radius:6px}
+ .hoverReadout{position:absolute;pointer-events:none;background:rgba(13,17,23,.92);border:1px solid #30363d;
+  border-radius:6px;padding:6px 9px;font:12px/1.5 ui-monospace,monospace;color:#c9d1d9;white-space:nowrap;z-index:2}
  .bar{display:flex;gap:8px;align-items:center;width:min(94vw,1100px);color:#c9d1d9;font-size:12px;flex-wrap:wrap}
  .bar button{width:auto;margin:0;padding:6px 10px}
  .bar input[type=range]{flex:1;min-width:180px;padding:0}
@@ -1453,7 +1455,10 @@ CONSOLE_HTML = """<!doctype html>
 <div id="replayOverlay" class="overlay">
  <div class="bar" style="justify-content:space-between"><b id="replayTitle">回放</b><button onclick="closeReplay()" style="background:#9e3b2e">关闭 ✕</button></div>
  <img id="replayImg" alt="回放帧">
- <canvas id="replayCanvas" style="display:none"></canvas>
+ <div id="replayCanvasWrap" style="position:relative;display:none">
+  <canvas id="replayCanvas"></canvas>
+  <div id="replayHover" class="hoverReadout" style="display:none"></div>
+ </div>
  <div class="bar">
   <button onclick="replayStep(-1)">◀ 上一帧</button>
   <button id="replayPlay" class="primary" onclick="replayToggle()">▶ 播放</button>
@@ -1885,7 +1890,7 @@ async function stopRec(){
  refreshReplaySessions();setRecordButtons(false,false);
 }
 // ----- 录屏回放 -----
-let RPLAY={sessions:[],cur:null,frames:[],idx:0,timer:null};
+let RPLAY={sessions:[],cur:null,frames:[],idx:0,timer:null,series:[]};
 async function refreshReplaySessions(){
  try{
   const d=await j('/api/v1/record/sessions');
@@ -1922,6 +1927,7 @@ function parseWaveCsv(text){
  }
  return {channel:meta.channel||'',xinc:parseFloat(meta['preamble_xincrement'])||0,times:rows.map(r=>r[0]),voltages:rows.map(r=>r[1])};
 }
+let replayWaveSeq=0,replayHoverX=null;
 async function drawReplayWave(waveRefs,seq){
  const series=[];
  for(const w of waveRefs){
@@ -1931,6 +1937,12 @@ async function drawReplayWave(waveRefs,seq){
   }catch(e){}
  }
  if(seq!==replayWaveSeq)return; // a newer frame was selected while fetching
+ RPLAY.series=series;replayHoverX=null;paintReplayWave();
+}
+// Repaint from the cached series: hovering must not re-fetch the CSVs.
+function paintReplayWave(cursorX){
+ if(cursorX!==undefined)replayHoverX=cursorX;
+ const series=RPLAY.series||[];
  const cv=document.getElementById('replayCanvas'),cx=cv.getContext('2d');
  cv.width=cv.clientWidth||1000;cv.height=cv.clientHeight||480;
  cx.fillStyle='#0d1117';cx.fillRect(0,0,cv.width,cv.height);
@@ -1964,13 +1976,29 @@ async function drawReplayWave(waveRefs,seq){
  });
  cx.fillStyle='#8b949e';cx.font='11px ui-monospace,monospace';
  cx.fillText(hi.toFixed(3)+' V',12,cv.height-8);
+ // Hover readout: vertical cursor + one coloured value per channel, using
+ // the same channel colours as the traces above.
+ const hover=document.getElementById('replayHover');
+ if(replayHoverX===null||replayHoverX<0||replayHoverX>=cv.width){hover.style.display='none';return;}
+ const x=Math.round(replayHoverX),lines=[];
+ cx.strokeStyle='#8b949e';cx.lineWidth=1;cx.setLineDash([4,4]);
+ cx.beginPath();cx.moveTo(x+0.5,0);cx.lineTo(x+0.5,cv.height);cx.stroke();cx.setLineDash([]);
+ series.forEach((s,si)=>{
+  const i=clamp(Math.round(x/cv.width*(s.times.length-1)),0,s.times.length-1);
+  const v=s.voltages[i],col=colorOf(s.channel,si);
+  cx.fillStyle=col;cx.beginPath();cx.arc(x+0.5,y(v),3,0,Math.PI*2);cx.fill();
+  lines.push('<div style="color:'+col+'">'+s.channel.replace('CHANnel','CH')+'&nbsp; '+v.toFixed(4)+
+             ' V&nbsp; @&nbsp; '+fmtTime(s.times[i])+'</div>');
+ });
+ hover.innerHTML=lines.join('');
+ hover.style.left=Math.max(4,Math.min(x+14,cv.width-230))+'px';
+ hover.style.top='8px';hover.style.display='';
 }
-let replayWaveSeq=0;
 function showReplayFrame(){
  const f=RPLAY.frames[RPLAY.idx];if(!f)return;
- const img=document.getElementById('replayImg'),cv=document.getElementById('replayCanvas');
+ const img=document.getElementById('replayImg'),wrap=document.getElementById('replayCanvasWrap');
  const hasShot=!!f.file;
- img.style.display=hasShot?'':'none';cv.style.display=hasShot?'none':'';
+ img.style.display=hasShot?'':'none';wrap.style.display=hasShot?'none':'';
  if(hasShot)img.src='/api/v1/files/'+encodeURIComponent(RPLAY.cur.name+'/'+f.file)+'?t='+Date.now();
  document.getElementById('replaySeek').value=RPLAY.idx;
  document.getElementById('replayPos').textContent=(RPLAY.idx+1)+' / '+RPLAY.frames.length;
@@ -1981,7 +2009,8 @@ function showReplayFrame(){
   (waves.length?waves.map(w=>'<a style="color:#58a6ff;text-decoration:none" target="_blank" href="/api/v1/files/'+
    encodeURIComponent(RPLAY.cur.name+'/'+w.file)+'">'+w.channel.replace('CHANnel','CH')+' ('+w.points+'点)</a>').join('   ')
    :'<span style="color:#8b949e">本帧无波形数据（录制时未勾选通道）</span>');
- if(hasShot){replayWaveSeq++;}
+ if(hasShot){replayWaveSeq++;RPLAY.series=[];replayHoverX=null;
+  document.getElementById('replayHover').style.display='none';}
  else if(waves.length){const seq=++replayWaveSeq;drawReplayWave(waves,seq);}
 }
 function replayStep(d){
@@ -2040,6 +2069,17 @@ refreshReplaySessions();
 syncRecordState();
 refreshSnaps(true);
 window.addEventListener('resize',()=>{if(currentTab==='wave'){drawWave();}});
+// Replay hover: sample values while paused (or playing) without re-fetching.
+(function(){
+ const cv=document.getElementById('replayCanvas');
+ if(!cv)return;
+ cv.addEventListener('mousemove',e=>{
+  if(!(RPLAY.series||[]).length)return;
+  const r=cv.getBoundingClientRect();
+  paintReplayWave(Math.round(e.clientX-r.left));
+ });
+ cv.addEventListener('mouseleave',()=>paintReplayWave(null));
+})();
 // Channel checkboxes: for a loaded session they filter the displayed traces
 // (no device access); for live data they trigger a fresh acquisition.
 let chTimer=null;

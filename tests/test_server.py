@@ -737,7 +737,7 @@ def test_recorded_session_frames_are_selectable_snapshots(tmp_path):
     session_name = "session_20261210_193718"
     session_dir = tmp_path / session_name
     (session_dir / "waveforms").mkdir(parents=True)
-    rel = "waveforms/wave_000004_ch1.csv"
+    rel = "frame_000004_ch1.csv"
     shutil.copy(Path(service._waveform_root()) / saved["file"], session_dir / rel)
     (session_dir / "session.json").write_text(json.dumps({
         "name": session_name,
@@ -759,7 +759,7 @@ def test_recorded_session_frames_are_selectable_snapshots(tmp_path):
     entries = service.list_snapshots()["snapshots"]
     entry = next(e for e in entries if e.get("session") == session_name)
     assert entry["file"] == f"{session_name}/{rel}"
-    assert entry["group"] == f"{session_name}/frame_0004"
+    assert entry["group"] == f"{session_name}/frame_000004"
     assert entry["frame"] == 4
 
     loaded = service.load_snapshot(entry["file"])

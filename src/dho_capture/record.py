@@ -71,6 +71,16 @@ class RecordResult:
         }
 
 
+def _wave_name(seq: int, channel: str, fmt: str) -> str:
+    """Waveform file for a frame, sharing the screenshot's frame number.
+
+    ``frame_000004.png`` and ``frame_000004_ch1.csv`` therefore sit side by
+    side in the session directory and are obviously the same capture.
+    """
+    suffix = channel.lower().replace("channel", "ch")
+    return f"frame_{seq:06d}_{suffix}.{fmt.lower()}"
+
+
 def _frame_name(seq: int, fmt: str) -> str:
     return f"frame_{seq:06d}.{fmt.lower()}"
 
@@ -100,11 +110,12 @@ def record_screen(
 
     Waveform recording is the primary function: when ``waveform_channels`` is
     non-empty, the raw samples of each channel are read in the same locked
-    device window and written to ``waveforms/`` under the session directory.
-    Each frame entry records the corresponding waveform files in its
-    ``waveforms`` field. Screen capture is optional via ``capture_screen``;
-    when False no PNG is produced and each frame entry carries only the
-    waveform data (``file`` is null).
+    device window and written next to the screenshots in the session folder,
+    using the same ``frame_NNNNNN`` prefix (``frame_000004.png`` plus
+    ``frame_000004_ch1.csv``). Each frame entry records the corresponding
+    waveform files in its ``waveforms`` field. Screen capture is optional via
+    ``capture_screen``; when False no PNG is produced and each frame entry
+    carries only the waveform data (``file`` is null).
     """
     out = Path(session_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -115,9 +126,8 @@ def record_screen(
     if mode is None:
         raise DhoCaptureError(f"waveform_mode must be one of {VALID_MODES}")
     raw_mode = mode == "RAW"
-    wave_dir = out / "waveforms"
-    if wave_channels:
-        wave_dir.mkdir(parents=True, exist_ok=True)
+    # Waveforms live in the session root with the same frame_NNNNNN prefix as
+    # the screenshot, so both halves of a frame stay together.
     started_at = _now()
     t0 = time.monotonic()
     deadline = t0 + max(0.0, duration_s)
@@ -186,12 +196,12 @@ def record_screen(
                                 fmt="WORD",
                                 points=waveform_points,
                             )
-                            wname = f"wave_{seq:06d}_{channel.replace('CHANnel', 'CH').lower()}.{wave_fmt}"
-                            write_waveform(wf, wave_dir / wname, wave_fmt)
+                            wname = _wave_name(seq, channel, wave_fmt)
+                            write_waveform(wf, out / wname, wave_fmt)
                             wave_files.append(
                                 {
                                     "channel": channel,
-                                    "file": f"waveforms/{wname}",
+                                    "file": wname,
                                     "points": len(wf),
                                     "xincrement": wf.preamble.xincrement,
                                 }
@@ -265,18 +275,23 @@ def record_screen(
 
 
 def _next_seq(out: Path, fmt: str, *, capture_screen: bool = True) -> int:
-    if capture_screen:
-        existing = {p.name for p in out.glob(f"frame_*.{fmt.lower()}")}
-        seq = 1
-        while _frame_name(seq, fmt) in existing:
-            seq += 1
-        return seq
-    # Waveform-only sessions have no frame images; derive the next sequence
-    # from existing wave files so a resumed session does not overwrite them.
-    wave_dir = out / "waveforms"
-    existing = {p.name for p in wave_dir.glob("wave_*.csv")} if wave_dir.exists() else set()
+    """First unused frame number in a session.
+
+    Screenshots and waveforms share the ``frame_NNNNNN`` prefix now, so both
+    are considered. Legacy ``waveforms/wave_NNNNNN_*`` files count too when
+    resuming an older session.
+    """
+    taken: set[int] = set()
+    for path in out.glob("frame_*"):
+        digits = path.name[6:12]
+        if digits.isdigit():
+            taken.add(int(digits))
+    for path in (out / "waveforms").glob("wave_*.csv"):
+        digits = path.name[5:11]
+        if digits.isdigit():
+            taken.add(int(digits))
     seq = 1
-    while any(name.startswith(f"wave_{seq:06d}_") for name in existing):
+    while seq in taken:
         seq += 1
     return seq
 
