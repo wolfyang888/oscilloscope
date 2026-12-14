@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from .config import Config
 from .decoder_service import DecoderService
 from .errors import DhoCaptureError, ScopeNotConnectedError, ScopeTimeoutError
+from .local_record import LocalRecordController
 from .models import TriggerConfig
 from .record import (
     RecordResult,
@@ -221,6 +222,13 @@ class ScopeService:
         self.transport: Any | None = None
         self.state = ServiceState(started_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
         self.job = RecordingJob()
+        self.local_record = LocalRecordController(
+            transport_factory=self._require_transport,
+            lock=self.lock,
+            output_root=config.http.output_root,
+            trigger=None,  # bound lazily in local_record_start via self.trigger()
+            on_complete=lambda job: self._append_local_record_meta(job),
+        )
         self.trigger_cfg = config.trigger
         self.waveform_mode = config.record_screen.waveform_mode
         # Timestamp of the last watchdog revival, so a device that keeps dying
@@ -976,6 +984,119 @@ class ScopeService:
         job.thread.join(timeout=20)
         return {"ok": True, **self.recording_status()}
 
+    # ----- local recording (scenario 4) ------------------------------
+    def _local_busy(self) -> bool:
+        return self.job.running or (self.job.thread is not None and self.job.thread.is_alive())
+
+    def local_record_start(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Arm local recording; mutually exclusive with remote screen recording."""
+        if self._local_busy() or self.local_record.job.is_active():
+            raise DhoCaptureError(
+                "A recording is already running (remote or local)"
+            )
+        with self.lock:
+            self._require_transport()
+            # Bind the trigger controller once a transport exists (lazy).
+            self.local_record._trigger = self.trigger()
+            result = self.local_record.arm(payload)
+            job = self.local_record.job
+            job.thread = threading.Thread(
+                target=self.local_record.run, name="dho-local-record", daemon=True
+            )
+        job.thread.start()
+        return {"ok": True, **result}
+
+    def local_record_stop(self) -> dict[str, Any]:
+        return self.local_record.stop()
+
+    def local_record_status(self) -> dict[str, Any]:
+        return self.local_record.status()
+
+    def local_record_retry(self) -> dict[str, Any]:
+        if self._local_busy():
+            raise DhoCaptureError("Stop the remote recording before retrying")
+        return self.local_record.retry()
+
+    def local_record_transfers(self) -> dict[str, Any]:
+        job = self.local_record.job
+        return {
+            "ok": True,
+            "session": job.session,
+            "file_a": job.file_a,
+            "transfer": job.progress.as_dict() if job.progress else None,
+        }
+
+    def record_mode(self) -> dict[str, Any]:
+        """Return which recording mode is active, for the unified stop button."""
+        remote = self._local_busy()
+        local_job = self.local_record.job
+        local = local_job.is_active()
+        if local:
+            mode = "local"
+        elif remote:
+            mode = "remote"
+        else:
+            mode = "none"
+        return {
+            "ok": True,
+            "mode": mode,
+            "remote": {
+                "running": self.job.running,
+                "frames": self.job.frames,
+            },
+            "local": local_job.as_dict(),
+        }
+
+    def stop_recording(self) -> dict[str, Any]:
+        """Unified stop: terminate whichever recording is currently active."""
+        mode = self.record_mode()["mode"]
+        if mode == "remote":
+            return {"ok": True, "stopped": "remote", **self.stop_screen_recording()}
+        if mode == "local":
+            return {"ok": True, "stopped": "local", **self.local_record_stop()}
+        return {"ok": True, "stopped": "none", "note": "no active recording"}
+
+    def on_sender_hit(self) -> bool:
+        """Called from the sender pipeline when a rule fires (plan4 §6.4)."""
+        return self.local_record.job.on_hit("sender")
+
+    def _append_local_record_meta(self, job: Any) -> None:
+        """Persist the local_record section into the session.json (P5)."""
+        if not job.target_path:
+            return
+        session_root = Path(job.session_dir).parent
+        meta_path = session_root / "session.json"
+        section = {
+            "trigger_source": job.trigger_source,
+            "hit_source": job.hit_source,
+            "hit_at": job.hit_at,
+            "file_a": job.file_a,
+            "scope_path": job.scope_path,
+            "target_path": job.target_path,
+            "points": job.total_points,
+            "copied_points": (
+                job.progress.next_point - 1 if job.progress else 0
+            ),
+            "sha256": job.progress.partial_sha256 if job.progress else "",
+            "status": job.state.lower(),
+        }
+        data: dict[str, Any] = {"local_record": section}
+        if meta_path.exists():
+            try:
+                data = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+            data["local_record"] = section
+        else:
+            data = {
+                "session_dir": str(session_root),
+                "started_at": job.hit_at,
+                "local_record": section,
+            }
+        meta_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
     def list_record_sessions(self) -> dict[str, Any]:
         """List screen-recording sessions by reading each session.json."""
         root = self._root()
@@ -1567,9 +1688,16 @@ CONSOLE_HTML = """<!doctype html>
     <label><input type="checkbox" id="rw4"> CH4</label>
    </div>
    <div class="chbox"><label><input type="checkbox" id="recShot"> 同时录屏（每帧截图，默认关闭）</label></div>
-   <button id="btnStartRec" class="primary" onclick="startRec()">开始录制</button>
+   <div class="secTitle">本地录制（触发命中 → 存示波器 → 断点回传）</div>
+   <div class="row"><div><label>触发来源</label><select id="localTrigSource"><option value="any">任一方</option><option value="sender">发送方</option><option value="receiver">接收方（示波器）</option></select></div>
+   <div><label>回传分块(点)</label><input id="localChunk" type="number" value="10000"></div></div>
+   <button id="btnStartRec" class="primary" onclick="startRec()">远程录制</button>
+   <button id="btnLocalRec" onclick="startLocalRec()">本地录制</button>
    <button id="btnStopRec" disabled onclick="stopRec()">停止录制</button>
-   <pre id="recOut">未录制。开始后「开始录制」变灰、「停止录制」可用。</pre>
+   <div class="mini" id="recModeOut">当前任务：无</div>
+   <div class="mini" id="localRecOut">本地录制状态：未布防</div>
+   <button id="btnLocalRecRetry" disabled onclick="retryLocalRec()">断点续传</button>
+   <pre id="recOut">远程录制：波形经 SDK 直接写入 PC。开始后按钮变灰、「停止录制」可用。</pre>
    <label>回放会话</label><select id="replaySession"><option value="">— 加载中 —</option></select>
    <div class="row"><button onclick="openReplay()">▶ 回放</button><button onclick="refreshReplaySessions()">刷新列表</button></div>
    <pre id="replayOut"></pre>
@@ -2072,38 +2200,86 @@ async function applySrate(){
  if(!(hz>0)){out('recOut',{error:'采样率必须为正数'});return;}
  out('recOut',await post('/api/v1/acquire',{srate_hz:hz}));}
 async function readAcquire(){out('recOut',await j('/api/v1/acquire'));}
-let recBusy=false;
-function setRecordButtons(running,busy){
- recBusy=!!busy;
- const s=document.getElementById('btnStartRec'),t=document.getElementById('btnStopRec');
- s.disabled=running||busy;t.disabled=!running||busy;
- s.textContent=busy?'启动中…':(running?'录制中…':'开始录制');
+let recBusy=false,recMode='none';
+function setRecordButtons(mode,busy){
+ recBusy=!!busy;recMode=mode||'none';
+ const s=document.getElementById('btnStartRec'),l=document.getElementById('btnLocalRec'),
+       t=document.getElementById('btnStopRec'),r=document.getElementById('btnLocalRecRetry');
+ if(!s||!l||!t)return;
+ const anyActive=recMode!=='none';
+ s.disabled=anyActive||busy;l.disabled=anyActive||busy;
+ t.disabled=(!anyActive)||busy;
+ s.textContent=busy?'启动中…':(recMode==='remote'?'远程录制中…':'远程录制');
+ l.textContent=busy?'布防中…':(recMode==='local'?'本地录制中…':'本地录制');
  t.textContent=busy?'停止中…':'停止录制';
+ if(r){const st=document.getElementById('localRecOut').textContent||'';
+  r.disabled=busy||!(st.indexOf('ERROR')>=0||st.indexOf('COPYING')>=0||st.indexOf('中断')>=0);}
 }
 async function syncRecordState(){
- try{const r=await j('/api/v1/record/status');if(!recBusy)setRecordButtons(!!r.running,false);}catch(e){}
+ try{const m=await j('/api/v1/record/mode');
+  const rs=await j('/api/v1/record/status');if(!recBusy){
+  setRecordButtons(m.mode||'none',false);
+  document.getElementById('recModeOut').textContent='当前任务：'+
+   (m.mode==='remote'?'远程录制中':m.mode==='local'?'本地录制中':'无');
+  const st=m.local||{};
+  if(m.mode==='local'||st.file_a){
+   const tp=st.transfer||{};
+   document.getElementById('localRecOut').textContent='本地录制状态：'+st.state+
+    (st.total_points?' · '+tp.points_done+'/'+st.total_points+' 点':'')+
+    (st.error?' · '+st.error:'');
+   if(m.mode==='none'&&(st.state==='DONE'||st.state==='ERROR')){
+    document.getElementById('recModeOut').textContent=
+     '当前任务：本地录制'+(st.state==='DONE'?'完成':'失败');
+   }
+  }
+ }}catch(e){}
+}
+function selectedRecChannels(){
+ let chans=['CHANnel1','CHANnel2','CHANnel3','CHANnel4'].filter((c,i)=>document.getElementById('rw'+(i+1)).checked);
+ if(!chans.length){chans=['CHANnel1'];document.getElementById('rw1').checked=true;}
+ return chans;
 }
 async function startRec(){
  if(document.getElementById('btnStartRec').disabled)return;
- let chans=['CHANnel1','CHANnel2','CHANnel3','CHANnel4'].filter((c,i)=>document.getElementById('rw'+(i+1)).checked);
- if(!chans.length){chans=['CHANnel1'];document.getElementById('rw1').checked=true;}
  const shot=document.getElementById('recShot').checked;
  const hz=parseFloat(document.getElementById('recSrate').value);
- const req={interval_ms:parseInt(document.getElementById('interval').value),duration_s:parseFloat(document.getElementById('duration').value),waveform_channels:chans,capture_screen:shot,mode:document.getElementById('recMode').value,waveform_points:parseInt(document.getElementById('recPoints').value)||1000};
+ const req={interval_ms:parseInt(document.getElementById('interval').value),duration_s:parseFloat(document.getElementById('duration').value),waveform_channels:selectedRecChannels(),capture_screen:shot,mode:document.getElementById('recMode').value,waveform_points:parseInt(document.getElementById('recPoints').value)||1000};
  if(hz>0)req.srate_hz=hz;
- setRecordButtons(false,true);out('recOut','启动录制中…');
+ setRecordButtons('none',true);out('recOut','启动远程录制中…');
  try{
   const d=await post('/api/v1/record/screen/start',req);out('recOut',d);
-  setRecordButtons(!!d.ok,false);
+  setRecordButtons(d.ok?'remote':'none',false);
   if(d.ok)refreshReplaySessions();
- }catch(e){out('recOut',{error:String(e)});setRecordButtons(false,false);}
+ }catch(e){out('recOut',{error:String(e)});setRecordButtons('none',false);}
+}
+async function startLocalRec(){
+ if(document.getElementById('btnLocalRec').disabled)return;
+ const req={trigger_source:document.getElementById('localTrigSource').value,
+  channels:selectedRecChannels(),chunk_points:parseInt(document.getElementById('localChunk').value)||10000,
+  source:'memory'};
+ setRecordButtons('none',true);
+ document.getElementById('localRecOut').textContent='本地录制状态：ARMED（等待触发）';
+ out('recOut','本地录制布防中…');
+ try{
+  const d=await post('/api/v1/record/local/start',req);out('recOut',d);
+  setRecordButtons('local',false);
+ }catch(e){out('recOut',{error:String(e)});setRecordButtons('none',false);
+  document.getElementById('localRecOut').textContent='本地录制状态：ERROR '+String(e);}
 }
 async function stopRec(){
  if(document.getElementById('btnStopRec').disabled)return;
- setRecordButtons(true,true);out('recOut','停止中…');
- try{out('recOut',await post('/api/v1/record/screen/stop'));}
+ setRecordButtons(recMode,true);out('recOut','停止中…');
+ try{const d=await post('/api/v1/record/stop',{});out('recOut',d);
+  document.getElementById('localRecOut').textContent='本地录制状态：已停止（断点保留）';}
  catch(e){out('recOut',{error:String(e)});}
- refreshReplaySessions();setRecordButtons(false,false);
+ refreshReplaySessions();setRecordButtons('none',false);
+}
+async function retryLocalRec(){
+ if(document.getElementById('btnLocalRecRetry').disabled)return;
+ out('recOut','断点续传中…');
+ try{const d=await post('/api/v1/record/local/retry',{});out('recOut',d);
+  setRecordButtons(d.state==='DONE'?'none':'local',false);
+ }catch(e){out('recOut',{error:String(e)});}
 }
 // ----- 录屏回放 -----
 let RPLAY={sessions:[],cur:null,frames:[],idx:0,timer:null,series:[]};
@@ -2621,6 +2797,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/record/status":
             self._guard(lambda: {"ok": True, **self.service.recording_status()})
             return
+        if path == "/api/v1/record/mode":
+            self._guard(lambda: self.service.record_mode())
+            return
+        if path == "/api/v1/record/local/status":
+            self._guard(lambda: self.service.local_record_status())
+            return
+        if path == "/api/v1/record/local/transfers":
+            self._guard(lambda: self.service.local_record_transfers())
+            return
         if path == "/api/v1/record/sessions":
             self._guard(lambda: self.service.list_record_sessions())
             return
@@ -2889,6 +3074,10 @@ class Handler(BaseHTTPRequestHandler):
             "/api/v1/trigger/wait": self.service.wait_and_capture,
             "/api/v1/record/screen/start": self.service.start_screen_recording,
             "/api/v1/record/screen/stop": lambda b: self.service.stop_screen_recording(),
+            "/api/v1/record/stop": lambda b: self.service.stop_recording(),
+            "/api/v1/record/local/start": self.service.local_record_start,
+            "/api/v1/record/local/stop": lambda b: self.service.local_record_stop(),
+            "/api/v1/record/local/retry": lambda b: self.service.local_record_retry(),
             "/api/v1/record/waveform/start": self.service.start_waveform_recording,
             "/api/v1/record/waveform/stop": lambda b: self.service.stop_waveform_recording(),
             "/api/v1/external/stop": self.service.external_stop,
@@ -2931,7 +3120,7 @@ def serve(config: Config, factory: TransportFactory, host: str = "", port: int =
 
     from .serial_service import SerialSyncService
 
-    sync = SerialSyncService(config, factory)
+    sync = SerialSyncService(config, factory, on_hit=service.on_sender_hit)
     if config.serial.sync.enabled:
         result = sync.start({})
         print(f"[serve] 串口联动已启动：{result}", flush=True)

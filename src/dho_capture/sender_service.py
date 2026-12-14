@@ -52,8 +52,11 @@ class SenderService:
     def __init__(self, config: Config, factory: TransportFactory, *,
                  endpoint: SenderEndpoint | None = None,
                  log_source: LogSource | None = None,
-                 serial_factory: Callable[..., Any] | None = None):
+                 serial_factory: Callable[..., Any] | None = None,
+                 on_hit: Callable[[], Any] | None = None):
         self.config = config
+        # plan4 §6.4: notify local recording when a sender rule fires.
+        self.on_hit = on_hit
         self.factory = factory
         self.lock = threading.RLock()
         self.state = SyncState()
@@ -464,6 +467,11 @@ class SenderService:
             if not hits:
                 continue
             self.state.hits += 1
+            if self.on_hit is not None:
+                try:
+                    self.on_hit()
+                except Exception:  # noqa: BLE001 - never break the capture loop
+                    pass
             assert self.worker is not None
             for hit in hits:
                 ev = self.worker.make_event(line, hit)

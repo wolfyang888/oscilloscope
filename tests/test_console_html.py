@@ -87,9 +87,10 @@ def test_record_buttons_track_backend_state():
     tick = js.split("async function tick", 1)[1]
     assert "syncRecordState()" in tick
     start = js.split("async function startRec", 1)[1]
-    assert "setRecordButtons(false,true)" in start
+    # setRecordButtons(mode, busy): busy=true freezes buttons while starting.
+    assert "setRecordButtons('none',true)" in start
     stop = js.split("async function stopRec", 1)[1]
-    assert "setRecordButtons(true,true)" in stop
+    assert "setRecordButtons(recMode,true)" in stop
 
 
 def test_serial_panel_has_mode_and_resume_controls():
@@ -268,3 +269,26 @@ def test_protocol_decode_panel_and_annotations():
     assert "decodeSeek(" in CONSOLE_HTML
     # Panel lives on the left, next to the waveform it annotates
     assert CONSOLE_HTML.index('id="decodeCard"') < CONSOLE_HTML.index('id="vsplit"')
+
+
+def test_local_recording_panel_and_wiring():
+    """plan4 scenario 4: local-record button, status, unified stop, APIs."""
+    from dho_capture.server import CONSOLE_HTML
+
+    # The remote button keeps its internal ID but is renamed in the UI.
+    assert 'id="btnStartRec" class="primary" onclick="startRec()">远程录制' in CONSOLE_HTML
+    assert 'id="btnLocalRec"' in CONSOLE_HTML
+    assert 'id="btnStopRec"' in CONSOLE_HTML
+    assert 'id="btnLocalRecRetry"' in CONSOLE_HTML
+    assert 'id="recModeOut"' in CONSOLE_HTML
+    assert 'id="localRecOut"' in CONSOLE_HTML
+    assert 'id="localTrigSource"' in CONSOLE_HTML
+    assert 'id="localChunk"' in CONSOLE_HTML
+    # JS wiring
+    assert "function startLocalRec()" in CONSOLE_HTML
+    assert "function retryLocalRec()" in CONSOLE_HTML
+    assert "function setRecordButtons(mode,busy)" in CONSOLE_HTML
+    assert "'/api/v1/record/mode'" in CONSOLE_HTML
+    assert "'/api/v1/record/local/start'" in CONSOLE_HTML
+    assert "'/api/v1/record/local/retry'" in CONSOLE_HTML
+    assert "post('/api/v1/record/stop'" in CONSOLE_HTML
