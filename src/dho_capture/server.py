@@ -1584,15 +1584,16 @@ CONSOLE_HTML = """<!doctype html>
      <button onclick="waveZoomFactor(0.6)">放大</button><button onclick="waveZoomFactor(1.6)">缩小</button>
      <button onclick="waveReset()">复位</button>
     </div>
-    <div class="row"><label>历史会话（含快照与录屏会话的波形；选中即叠加该会话全部通道，顶部通道框可再筛选）</label><select id="sessionSel" onchange="loadSession()"><option value="">— 加载中 —</option></select><button onclick="refreshSnaps(true)">刷新列表</button></div>
+    <div class="row"><label>历史会话（含快照与录屏会话的波形；选中即叠加该会话全部通道并自动解析，顶部通道框可再筛选；录制会话可点「回放」）</label><select id="sessionSel" onchange="loadSession()"><option value="">— 加载中 —</option></select><button onclick="refreshSnaps(true)">刷新列表</button><button onclick="openReplay()">▶ 回放</button></div>
     <pre id="wvMsg"></pre>
+    <pre id="replayOut"></pre>
    </div>
   </div>
 
   <div class="card" id="decodeCard"><h2>协议解析（可插拔解码器）</h2>
    <div class="row">
     <div><label>解析器（含第三方插件）</label><select id="decoderSel" onchange="onDecoderChange()"><option value="">— 加载中 —</option></select></div>
-    <div><label>历史波形快照</label><select id="decodeSnapshot"><option value="">— 从上方波形数据页加载的会话 —</option></select></div>
+    <div class="mini">解析对象取自上方「屏幕预览 / 波形数据」选中的会话，选中波形即自动解析。</div>
    </div>
    <div class="mini" id="decoderMeta">解析器版本、来源与能力将在选择后显示。</div>
    <div class="secTitle">解析参数（由解析器 schema 自动生成）</div>
@@ -1600,9 +1601,9 @@ CONSOLE_HTML = """<!doctype html>
    <div class="secTitle">A1 / Golden 与比对</div>
    <div class="row"><input id="decodeA1" placeholder="A1 十六进制，如 AA55A65A010203（留空仅预览）"><select id="decodeAlign"><option value="sync">同步头对齐</option><option value="start">起始对齐</option></select></div>
    <div class="row"><input id="decodeSync" value="AA 55 A6 5A" placeholder="同步头"><label class="caseLbl"><input type="checkbox" id="decodeLive"> 用实时波形（需连接设备）</label></div>
-   <div class="row"><button onclick="decodePreview()">预览解析</button><button class="primary" onclick="decodeRun()">解析并比对</button><button onclick="refreshDecodeSessions()">刷新报告</button></div>
+   <div class="row"><button class="primary" onclick="decodeRun()">解析并比对</button><button onclick="refreshDecodeSessions()">刷新报告</button></div>
    <div class="annLegend"><span><i style="background:#39d0d8"></i>帧边界(SOF/EOF)</span><span><i style="background:#3fb950"></i>载荷</span><span><i style="background:#d2a8ff"></i>校验</span><span><i style="background:#d29922"></i>帧结果</span><span><i style="background:#f85149"></i>错误</span></div>
-   <div id="decodeFrames" class="readout" style="max-height:220px;overflow:auto">尚未解析。选择解析器与波形后点「预览解析」。</div>
+   <div id="decodeFrames" class="readout" style="max-height:220px;overflow:auto">尚未解析。在上方「屏幕预览 / 波形数据」选中波形后会自动解析。</div>
    <div class="row"><select id="decodeSessions"><option value="">— 解析报告 —</option></select><button onclick="openDecodeReport()">打开报告</button></div>
    <pre id="decodeOut"></pre>
   </div>
@@ -1719,9 +1720,7 @@ CONSOLE_HTML = """<!doctype html>
    <div class="mini" id="localRecOut">本地录制状态：未布防</div>
    <button id="btnLocalRecRetry" disabled onclick="retryLocalRec()">断点续传</button>
    <pre id="recOut">远程录制：波形经 SDK 直接写入 PC。开始后按钮变灰、「停止录制」可用。</pre>
-   <label>回放会话</label><select id="replaySession"><option value="">— 加载中 —</option></select>
-   <div class="row"><button onclick="openReplay()">▶ 回放</button><button onclick="refreshReplaySessions()">刷新列表</button></div>
-   <pre id="replayOut"></pre>
+   <div class="mini">回放已移至左侧「屏幕预览 / 波形数据」面板：在「历史会话」中选中录制会话后点「▶ 回放」。</div>
   </div>
 
   <div class="card"><h2>文件</h2><pre id="files"></pre></div>
@@ -1753,7 +1752,6 @@ let DECODE_ANNOT=[],DECODE_SEL=-1;  // v3.3: waveform annotation track
 // 解码标注按「段类型」分色：帧边界(SOF/EOF)=青、载荷=绿、校验=紫、帧结果=黄、错误=红。
 // 取色规则见 drawDecodeAnnotations：danger 优先红，否则按 kind 段色，不再让 info 盖掉段色。
 const ANN_COLOR={info:'#3fb950',warning:'#d29922',danger:'#f85149',address:'#58a6ff',data:'#3fb950',error:'#f85149',crc:'#d2a8ff',start:'#39d0d8',stop:'#39d0d8',frame:'#d29922'};
-const ANN_LANE={start:0,stop:0,frame:1,data:2,crc:3,address:2,error:4};
 const canvas=document.getElementById('waveCanvas'),ctx=canvas.getContext('2d');
 function switchTab(t){
  currentTab=t;
@@ -1850,49 +1848,53 @@ function drawWave(){
  series.forEach((s,si)=>{ctx.fillStyle=colorOf(s.channel,si);ctx.fillText(s.channel.replace('CHANnel','CH'),w-90,16+si*15);});
  drawDecodeAnnotations(w,h,t,a,b,span);
 }
-// v3.3: draw the protocol annotation track below the waveform. Annotations
-// are time intervals from the decoder; every visible one gets a lane so that
-// overlapping frames stay legible. The decoded value (annotation label) is
-// drawn on the track when there is room; dense frames are thinned per lane to
-// keep text readable. A selected frame is always shown and highlighted.
+// v3.3: draw the protocol annotation track below the waveform. All segments
+// share one single row (no per-kind lanes): each is a coloured interval on the
+// same timeline, keeping the distinct segment colours. Dense labels are thinned
+// by measured width so they never overlap; a selected frame is always shown.
 function drawDecodeAnnotations(w,h,t,a,b,span){
  if(!DECODE_ANNOT.length||!t.length)return;
- // 每种段类型固定占一个 lane：帧边界/帧结果/载荷/校验/错误互不重叠。
- // 同一 lane 内（如多个载荷字节）按文字宽度做防重叠抽稀。
- const usedLanes=new Set();
- for(const an of DECODE_ANNOT){usedLanes.add(ANN_LANE[an.kind||'data']!==undefined?ANN_LANE[an.kind||'data']:2);}
- const maxLane=usedLanes.size?Math.max(...usedLanes)+1:1;
- const laneH=11,maxLanes=Math.max(1,Math.min(maxLane,8));
- const trackH=Math.min(140,24+maxLanes*laneH),top=h-trackH;
+ const trackH=38,top=h-trackH;
  ctx.fillStyle='rgba(13,17,23,.88)';ctx.fillRect(0,top,w,trackH);
  ctx.fillStyle='#8b949e';ctx.font='10px ui-monospace,monospace';ctx.fillText('解码标注',6,top+10);
  const t0=t[a],t1=t[b],tr=Math.max(t1-t0,1e-12);
- const lastTextEnd={};
+ const y=top+25;
+ // 关键标签（载荷 data / 校验 crc / 错误 error）必须显示；帧摘要、SOF/EOF 空间不足才抽稀。
+ // 段色块始终画在同一条中线；文字在轨道内用上下两个子档错位，密集多字节也不互相盖。
+ const KEY=new Set(['data','crc','error']);
+ const textEnd={0:-Infinity,1:-Infinity};
  ctx.font='9px ui-monospace,monospace';
+ const vis=[];
  DECODE_ANNOT.forEach((an,idx)=>{
   const st=Number(an.start_s),en=Number(an.end_s);
   if(en<t0||st>t1)return;
   const kind=an.kind||'data';
-  const lane=ANN_LANE[kind]!==undefined?ANN_LANE[kind]:2;
   const x0=clamp((st-t0)/tr*(w-1),0,w-1),x1=clamp((en-t0)/tr*(w-1),0,w-1);
   // danger 段（校验错/帧错误）强制红；其余按段类型分色，不再被 info 盖成一片绿。
   const color=an.severity==='danger'?ANN_COLOR.danger:(ANN_COLOR[kind]||ANN_COLOR[an.severity]||'#8b949e');
-  const y=top+22+lane*laneH;
   const bx=Math.min(x0,x1),bw=Math.max(2,Math.abs(x1-x0));
-  ctx.fillStyle=color;ctx.fillRect(bx,y-7,bw,3);
   const label=String(an.label||'');
-  if(label){
-   const tw=ctx.measureText(label).width;
-   const lx=clamp(bx+bw/2-tw/2,0,Math.max(0,w-tw));
-   const sel=idx===DECODE_SEL,last=lastTextEnd[lane];
-   if(sel||last===undefined||lx>=last+3){
-    ctx.fillStyle=sel?'#e6edf3':color;
-    ctx.fillText(label,lx,y+2);
-    lastTextEnd[lane]=lx+tw;
-   }
-  }
-  if(idx===DECODE_SEL){ctx.strokeStyle='#e6edf3';ctx.lineWidth=1;ctx.strokeRect(bx-1,y-8,bw+2,11);}
+  const sel=idx===DECODE_SEL;
+  // 色块 + 选中框：所有段都画，与是否显示文字无关。
+  ctx.fillStyle=color;ctx.fillRect(bx,y-10,bw,3);
+  if(sel){ctx.strokeStyle='#e6edf3';ctx.lineWidth=1;ctx.strokeRect(bx-1,y-11,bw+2,20);}
+  vis.push({label,color,bx,bw,sel,key:KEY.has(kind)||sel});
  });
+ const place=(it)=>{
+  if(!it.label)return;
+  const tw=ctx.measureText(it.label).width;
+  const lx=clamp(it.bx+it.bw/2-tw/2,0,Math.max(0,w-tw));
+  let lane=-1;
+  for(const L of [0,1]){if(lx>=textEnd[L]+3){lane=L;break;}}
+  // 关键标签两条子档都被占时强制放置（挑占用更早的那条），确保载荷/校验不被吞掉。
+  if(lane<0&&it.key)lane=textEnd[0]<=textEnd[1]?0:1;
+  if(lane<0)return;
+  ctx.fillStyle=it.sel?'#e6edf3':it.color;
+  ctx.fillText(it.label,lx,y+(lane===0?1:-9));
+  textEnd[lane]=Math.max(textEnd[lane],lx+tw);
+ };
+ vis.filter(it=>it.key).forEach(place);   // 载荷/校验/错误优先
+ vis.filter(it=>!it.key).forEach(place);  // 帧摘要/SOF/EOF 让位
 }
 function updateReadout(){
  if(!WAVE)return;
@@ -2034,7 +2036,25 @@ function loadSession(){
   const chans=new Set((WAVE&&WAVE.channels)||[]);
   CH_MAP.forEach(p=>{const el=document.getElementById(p[0]);if(el)el.checked=chans.has(p[1]);});
   drawBoth();
+  // 选中波形即用当前解析器自动解析，无需再点「预览解析」。
+  autoDecode();
  });
+}
+// The single source of truth for decoding: the first waveform of the session
+// selected in the "屏幕预览 / 波形数据" panel.
+function currentSessionSnapshot(){
+ const sel=document.getElementById('sessionSel');
+ const sess=SESSIONS[Number(sel.value)];
+ return (sess&&sess.files&&sess.files.length)?sess.files[0]:'';
+}
+// Kick off a decode when the decoders are ready; otherwise remember to do it
+// as soon as initDecode() finishes (page load races with the first session).
+let AUTO_DECODE_PENDING=false;
+function autoDecode(){
+ if(!DECODE_INFO.length){AUTO_DECODE_PENDING=true;return;}
+ if(!currentSessionSnapshot())return;
+ AUTO_DECODE_PENDING=false;
+ decodePreview();
 }
 // Populate the dropdown, newest session first. Pass loadLatest=true to also
 // read the newest session after populating (used on first load / refresh list).
@@ -2048,14 +2068,19 @@ async function refreshSnaps(loadLatest){
   SESSIONS=[...groups.entries()].map(([k,items])=>({
    key:k,files:items.map(s=>s.file),label:sessionLabel(items),
    ts:items.reduce((mx,s)=>s.saved_at>mx?s.saved_at:mx,'')||k,
+   // Recorded frames are grouped as "session_xxx/frame_N". Keep the session
+   // name so the single replay button can match the matching recording.
+   recSession:((items.find(s=>s.session)||{}).session)||
+    (k.indexOf('session_')===0&&k.indexOf('/frame_')>0?k.slice(0,k.indexOf('/frame_')):''),
   })).sort((a,b)=>b.ts.localeCompare(a.ts));
   sel.innerHTML='';
   if(!SESSIONS.length){
    const o=document.createElement('option');o.value='';o.textContent='— 暂无会话，请先快照 —';sel.appendChild(o);return;
   }
   SESSIONS.forEach((s,i)=>{const o=document.createElement('option');o.value=String(i);o.textContent=s.label;sel.appendChild(o);});
-  // Keep the user's current selection if still valid, else default to newest.
-  const prev=Number(sel.dataset.idx);
+  // Default to the newest session. Keep a manual selection only when the user
+  // is refreshing the list without the explicit "load latest" request.
+  const prev=loadLatest===true?-1:Number(sel.dataset.idx);
   sel.selectedIndex=(Number.isInteger(prev)&&prev>=0&&prev<SESSIONS.length)?prev:0;
   sel.dataset.idx=String(sel.selectedIndex);
   if(loadLatest===true)loadSession();
@@ -2335,16 +2360,15 @@ async function refreshReplaySessions(){
  try{
   const d=await j('/api/v1/record/sessions');
   RPLAY.sessions=d.sessions||[];
-  const sel=document.getElementById('replaySession');
-  sel.innerHTML=RPLAY.sessions.length
-   ?RPLAY.sessions.map((s,i)=>'<option value="'+i+'">'+s.name+' · '+s.frame_count+'帧 · '+s.started_at+'</option>').join('')
-   :'<option value="">— 暂无录制会话 —</option>';
  }catch(e){out('replayOut',{error:String(e)});}
 }
+// 回放对象取自「屏幕预览 / 波形数据」里选中的会话，与波形/解析共用同一个选择器。
 function openReplay(){
- const sel=document.getElementById('replaySession');
- if(sel.value===''||!RPLAY.sessions.length){out('replayOut','没有可回放的录制会话，请先录制');return;}
- const s=RPLAY.sessions[parseInt(sel.value)];
+ const sel=document.getElementById('sessionSel');
+ const sess=SESSIONS[Number(sel.value)];
+ if(!sess||!sess.recSession||!RPLAY.sessions.length){out('replayOut','所选会话没有可回放的录制帧。请在「历史会话」中选一个录制会话（名称含帧数）后再点回放');return;}
+ const s=RPLAY.sessions.find(x=>x.name===sess.recSession);
+ if(!s){out('replayOut','未找到会话 '+sess.recSession+' 的录制帧');return;}
  RPLAY.cur=s;RPLAY.frames=s.frames||[];RPLAY.idx=0;
  document.getElementById('replayOverlay').classList.add('on');
  document.getElementById('replayTitle').textContent='回放 · '+s.name+'  ('+s.frame_count+' 帧 / '+s.effective_fps+' fps)';
@@ -2526,8 +2550,10 @@ async function initDecode(){
   const cfg=await j('/api/v1/decode/config');
   if(cfg.decoder&&[...sel.options].some(o=>o.value===cfg.decoder))sel.value=cfg.decoder;
   onDecoderChange();
-  await refreshDecodeSnaps();await refreshDecodeSessions();
+  await refreshDecodeSessions();
   if(d.errors&&d.errors.length)out('decodeOut','插件加载告警：'+d.errors.join('；'));
+  // 首屏时解码器加载与首个会话加载可能竞速；解码器就绪后补做自动解析。
+  if(AUTO_DECODE_PENDING)autoDecode();
  }catch(e){out('decodeOut','解析器加载失败：'+e);}
 }
 function onDecoderChange(){
@@ -2560,16 +2586,9 @@ function decodeParams(){
  }
  return outp;
 }
-async function refreshDecodeSnaps(){
- try{
-  const d=await j('/api/v1/waveform/snapshots');
-  const sel=document.getElementById('decodeSnapshot');
-  sel.innerHTML='<option value="">— 选择历史波形 —</option>'+(d.snapshots||[]).map(s=>'<option value="'+s.file+'">'+s.file+(s.channel?' ('+s.channel+')':'')+'</option>').join('');
- }catch(e){}
-}
 function decodeBody(withA1){
  const body={decoder:document.getElementById('decoderSel').value,params:decodeParams(),
-  snapshot:document.getElementById('decodeSnapshot').value,
+  snapshot:currentSessionSnapshot(),
   live:document.getElementById('decodeLive').checked,
   sync_header:document.getElementById('decodeSync').value,
   alignment:document.getElementById('decodeAlign').value};
@@ -2593,7 +2612,7 @@ async function decodePreview(){
 }
 async function decodeRun(){
  const a1=document.getElementById('decodeA1').value.replace(/\\s/g,'');
- if(!a1){out('decodeOut','请先填写 A1（Golden）十六进制，或仅使用「预览解析」。');return;}
+ if(!a1){out('decodeOut','请先填写 A1（Golden）十六进制；不填可直接查看自动解析结果。');return;}
  out('decodeOut','解析并比对中…');
  try{const d=await post('/api/v1/decode/run',decodeBody(true));
   if(!d.ok){out('decodeOut',d);return;}

@@ -254,7 +254,8 @@ def test_protocol_decode_panel_and_annotations():
     assert 'id="decodeCard"' in CONSOLE_HTML
     assert 'id="decoderSel"' in CONSOLE_HTML
     assert 'id="decodeParams"' in CONSOLE_HTML
-    assert 'id="decodeSnapshot"' in CONSOLE_HTML
+    # 波形来源统一到唯一的「历史会话」选择器，不再有独立快照下拉框
+    assert 'id="decodeSnapshot"' not in CONSOLE_HTML
     assert 'id="decodeA1"' in CONSOLE_HTML
     assert 'id="decodeFrames"' in CONSOLE_HTML
     assert 'id="decodeOut"' in CONSOLE_HTML
@@ -272,23 +273,33 @@ def test_protocol_decode_panel_and_annotations():
 
 
 def test_decode_annotations_draw_value_text():
-    """解码标注轨道在色块旁绘制解码值，并做防重叠抽稀。"""
+    """载荷/校验值必须显示：关键标签优先放置并豁免抽稀，用 measureText 防重叠。"""
     js = CONSOLE_HTML
     assert "function drawDecodeAnnotations" in js
-    # 绘制 label 文本（解码值本身），并用 measureText 做同 lane 防重叠
     assert "const label=String(an.label||'')" in js
-    assert "ctx.measureText(label).width" in js
-    assert "ctx.fillText(label,lx,y+2)" in js
-    assert "lastTextEnd[lane]" in js
+    assert "const KEY=new Set(['data','crc','error'])" in js
+    # 用 measureText 测宽，关键标签优先、非关键标签让位
+    assert "ctx.measureText(it.label).width" in js
+    assert "vis.filter(it=>it.key).forEach(place)" in js
+    assert "vis.filter(it=>!it.key).forEach(place)" in js
+    # 关键标签两条子档都被占时强制放置，确保载荷/校验不被吞掉
+    assert "if(lane<0&&it.key)lane=" in js
+    assert "ctx.fillText(it.label,lx,y+(lane===0?1:-9))" in js
 
 
-def test_decode_annotations_segment_colors_and_lanes():
-    """帧边界/载荷/校验/错误各用独立颜色与固定 lane，段间不重叠。"""
+def test_decode_annotations_segment_colors_and_single_lane():
+    """色块合并到一条轨道；保留分色，关键数据文字优先显示、不再按 kind 分多行。"""
     js = CONSOLE_HTML
-    # 段类型 → 固定 lane 映射（不同段永不共 lane）
-    assert "const ANN_LANE={start:0,stop:0,frame:1,data:2,crc:3,address:2,error:4}" in js
-    assert "const lane=ANN_LANE[kind]!==undefined?ANN_LANE[kind]:2" in js
-    # 四类段色：帧边界青(SOF/EOF 同色)、载荷绿、校验紫、帧结果黄、错误红
+    # 不再有 per-kind lane 映射，所有段色块共用一条中线
+    assert "ANN_LANE" not in js
+    track = js.split("function drawDecodeAnnotations", 1)[1].split("function updateReadout", 1)[0]
+    assert "const trackH=38,top=h-trackH;" in track
+    assert "const y=top+25;" in track
+    # 色块统一画在 y-10 一条中线（不再有按 kind 的 lane 偏移）
+    assert "ctx.fillRect(bx,y-10,bw,3)" in track
+    # 文字只在轨道内两个子档错位，不是原来的 5 个固定 lane
+    assert "ANN_LANE[kind]" not in track
+    # 四类段色仍在：帧边界青(SOF/EOF 同色)、载荷绿、校验紫、帧结果黄、错误红
     assert "start:'#39d0d8',stop:'#39d0d8'" in js
     assert "data:'#3fb950'" in js
     assert "crc:'#d2a8ff'" in js
@@ -297,6 +308,45 @@ def test_decode_annotations_segment_colors_and_lanes():
     assert "an.severity==='danger'?ANN_COLOR.danger:(ANN_COLOR[kind]||ANN_COLOR[an.severity]" in js
     # 图例同步四段色
     assert "帧边界(SOF/EOF)" in js and "载荷" in js and "校验" in js
+
+
+def test_single_session_selector_and_auto_decode():
+    """三处会话/波形选择器合并为一个；选波形即自动解析；回放按钮移到波形面板。"""
+    from dho_capture.server import CONSOLE_HTML
+
+    # 只保留波形数据面板里的一个会话选择器
+    assert CONSOLE_HTML.count('id="sessionSel"') == 1
+    assert 'id="decodeSnapshot"' not in CONSOLE_HTML
+    assert 'id="replaySession"' not in CONSOLE_HTML
+    # 录制面板不再有自己的「刷新列表」，回放按钮也不再在录制面板
+    record = CONSOLE_HTML.split('id="recordCard"', 1)[1].split('<div class="card"><h2>文件', 1)[0]
+    assert 'refreshReplaySessions()' not in record
+    assert 'openReplay()' not in record
+    # 「刷新列表」只在波形面板出现一次（sessionSel 旁）
+    assert CONSOLE_HTML.count('onclick="refreshSnaps(true)"') == 1
+    # 回放按钮位于波形面板，且共用 sessionSel
+    wave = CONSOLE_HTML.split('id="tabWave"', 1)[1].split('</div>\n  </div>\n\n  <div class="card" id="decodeCard"', 1)[0]
+    assert 'onclick="openReplay()"' in wave
+    assert 'id="replayOut"' in CONSOLE_HTML
+
+    js = _script()
+    # 默认选中最新会话：带 loadLatest=true 的刷新强制选 index 0
+    assert 'const prev=loadLatest===true?-1:Number(sel.dataset.idx);' in js
+    # 选完波形自动解析，且解析源来自唯一选择器
+    assert 'function currentSessionSnapshot()' in js
+    assert 'snapshot:currentSessionSnapshot()' in js
+    load_session = js.split('function loadSession()', 1)[1].split('// The single source', 1)[0]
+    assert 'autoDecode();' in load_session
+    assert 'function autoDecode()' in js
+    assert 'decodePreview();' in js.split('function autoDecode()', 1)[1].split('function decodeBody', 1)[0]
+    # 「预览解析」按钮已移除，但解析 API 仍在（自动解析会调用）
+    assert '>预览解析<' not in CONSOLE_HTML
+    assert "'/api/v1/decode/preview'" in js
+    # 回放基于统一会话的 recSession，而非独立下拉框
+    open_replay = js.split('function openReplay()', 1)[1].split('// Parse a recorded waveform', 1)[0]
+    assert "getElementById('sessionSel')" in open_replay
+    assert 'sess.recSession' in open_replay
+    assert 'refreshSnaps' in js  # refreshReplaySessions 仍刷新数据，供匹配用
 
 
 def test_local_recording_panel_and_wiring():
