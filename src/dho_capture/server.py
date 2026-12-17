@@ -643,11 +643,22 @@ class ScopeService:
         }
         mode = str(self.config.connection.mode).lower()
         hz = by_mode.get(mode, 6_250_000)
+        target = int(getattr(self.config.record_screen, "target_srate_hz", 0) or 0)
+        minimum = int(getattr(self.config.record_screen, "decode_min_srate_hz", 0) or 0)
+        recommended = min(hz, target) if target > 0 else hz
+        warning = ""
+        if minimum > 0 and recommended < minimum:
+            warning = (
+                f"当前链路 BYTE 上限约 {hz} Hz，低于 LSULC 解码下限 {minimum} Hz；"
+                "请改用 USB，或降低期望解码能力"
+            )
         return {
             "ok": True,
             "srate_hz": hz,
+            "recommended_hz": recommended,
             "mode": mode,
             "basis": "USB TMC / LAN 带宽表（待设备实测确认）",
+            "warning": warning,
         }
 
     def acquire_settings(self) -> dict[str, Any]:
@@ -890,8 +901,10 @@ class ScopeService:
         )
         wave_mode = self.set_waveform_mode(requested_mode)["mode"]
         srate_result = None
-        if "srate_hz" in payload or "sample_rate_hz" in payload:
-            hz = payload.get("srate_hz", payload.get("sample_rate_hz"))
+        hz = payload.get("srate_hz", payload.get("sample_rate_hz"))
+        if hz is None:
+            hz = getattr(self.config.record_screen, "target_srate_hz", 0)
+        if hz:
             srate_result = self.set_sample_rate(hz)
         # Per-frame waveform capture; request may override the configured channels.
         if "waveform_channels" in payload:
@@ -910,6 +923,12 @@ class ScopeService:
         wave_points = int(
             payload.get("waveform_points") or self.config.record_screen.waveform_points
         )
+        read_fmt = str(
+            payload.get("waveform_read_format")
+            or getattr(self.config.record_screen, "waveform_read_format", "BYTE")
+        ).upper()
+        if read_fmt not in ("BYTE", "WORD"):
+            raise DhoCaptureError("waveform_read_format must be BYTE or WORD")
         # Screen capture is opt-in; default off so "start recording" means data.
         capture_screen = bool(payload.get("capture_screen", False))
         out_dir = Path(self.config.http.output_root) / Path(session).name
@@ -938,6 +957,7 @@ class ScopeService:
                     waveform_points=wave_points,
                     waveform_format=self.config.storage.format,
                     waveform_mode=wave_mode,
+                    waveform_read_format=read_fmt,
                     capture_screen=capture_screen,
                 )
                 job.result = result
@@ -958,6 +978,7 @@ class ScopeService:
             "waveform_channels": wave_channels,
             "waveform_points": wave_points,
             "waveform_mode": wave_mode,
+            "waveform_read_format": read_fmt,
             "srate": srate_result,
             "capture_screen": capture_screen,
         }
@@ -1520,7 +1541,7 @@ CONSOLE_HTML = """<!doctype html>
     <input id="connVid" value="0x1AB1" title="USB VID">
     <input id="connPid" value="0x044C" title="USB PID">
    </div>
-   <div class="row"><button onclick="listConnections()">扫描设备</button><button class="primary" onclick="applyConnection()">应用并连接</button><button onclick="resetUsb()" title="释放并重新打开 USB 设备句柄，清除停滞的 Bulk 管道">USB 复位</button><span id="usbState" class="usbChip" title="USB 设备句柄当前归属，由 GET /api/v1/usb/diagnostics 得出">USB —</span></div>
+   <div class="row"><button onclick="listConnections()">扫描设备</button><button class="primary" onclick="applyConnection()">应用并连接</button><button onclick="resetUsb()" title="释放并重新打开 USB 设备句柄，清除停滞的 Bulk 管道">USB 复位</button></div>
    <pre id="connOut">未连接。选择 USB 或填写 IP 后点「应用并连接」。</pre>
    <div class="secTitle">触发设置（接收方 / 示波器）</div>
    <div class="triggerGrid">
@@ -1580,7 +1601,7 @@ CONSOLE_HTML = """<!doctype html>
    <div class="row"><input id="decodeA1" placeholder="A1 十六进制，如 AA55A65A010203（留空仅预览）"><select id="decodeAlign"><option value="sync">同步头对齐</option><option value="start">起始对齐</option></select></div>
    <div class="row"><input id="decodeSync" value="AA 55 A6 5A" placeholder="同步头"><label class="caseLbl"><input type="checkbox" id="decodeLive"> 用实时波形（需连接设备）</label></div>
    <div class="row"><button onclick="decodePreview()">预览解析</button><button class="primary" onclick="decodeRun()">解析并比对</button><button onclick="refreshDecodeSessions()">刷新报告</button></div>
-   <div class="annLegend"><span><i style="background:#3fb950"></i>数据</span><span><i style="background:#d29922"></i>地址/警告</span><span><i style="background:#f85149"></i>错误</span></div>
+   <div class="annLegend"><span><i style="background:#39d0d8"></i>帧边界(SOF/EOF)</span><span><i style="background:#3fb950"></i>载荷</span><span><i style="background:#d2a8ff"></i>校验</span><span><i style="background:#d29922"></i>帧结果</span><span><i style="background:#f85149"></i>错误</span></div>
    <div id="decodeFrames" class="readout" style="max-height:220px;overflow:auto">尚未解析。选择解析器与波形后点「预览解析」。</div>
    <div class="row"><select id="decodeSessions"><option value="">— 解析报告 —</option></select><button onclick="openDecodeReport()">打开报告</button></div>
    <pre id="decodeOut"></pre>
@@ -1671,14 +1692,14 @@ CONSOLE_HTML = """<!doctype html>
   </div>
   <div class="card" id="recordCard"><h2>录制 / 回放（接收方）</h2>
    <div class="secTitle">采集 / 录制</div>
-   <div class="row"><div><label>间隔 (ms)</label><input id="interval" type="number" value="500"></div>
+   <div class="row"><div><label>间隔 (ms)</label><input id="interval" type="number" value="200"></div>
    <div><label>时长 (s)</label><input id="duration" type="number" value="10"></div></div>
    <div class="row">
-    <div><label>取数模式</label><select id="recMode"><option value="NORMal">NORMal（连续）</option><option value="RAW">RAW（冻结全采样）</option></select></div>
-    <div><label>采样率 (Hz)</label><input id="recSrate" type="number" placeholder="由 SDK 上限填入" title="留空表示使用 DHO924S SDK 支持的最高采样率"></div>
-    <div><label>点数</label><input id="recPoints" type="number" value="1000"></div>
+    <div><label>取数模式</label><select id="recMode"><option value="RAW" selected>RAW（冻结全采样，推荐解码）</option><option value="NORMal">NORMal（连续）</option></select></div>
+    <div><label>采样率 (Hz)</label><input id="recSrate" type="number" placeholder="由 SDK 上限填入" title="留空表示使用配置中的 5 MHz 目标采样率"></div>
+    <div><label>点数</label><input id="recPoints" type="number" value="20000"></div>
    </div>
-   <div class="mini" id="srateHint">默认值由程序填入「DHO924S SDK 支持的最高采样率」，NORMal 与 RAW 共用；切换取数模式不会重置手动修改值。实际值以回读为准。</div>
+   <div class="mini" id="srateHint">默认 5 MHz + RAW + BYTE + 20000 点：兼顾 LSULC 解码与 USB 近实时回传；LAN 链路会自动给出告警。实际值以回读为准。</div>
    <div class="row"><button onclick="applySrate()">应用采样率</button><button onclick="readAcquire()">读取采集设置</button></div>
    <label>波形通道（必录，至少保留一个；默认 CH1）</label>
    <div class="chbox">
@@ -1729,7 +1750,10 @@ async function j(url,opt){const r=await fetch(url,opt);return r.json();}
 const post=(url,body)=>j(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
 let currentTab='shot',WAVE=null,cursor=0,view={a:0,b:0},drag=null;
 let DECODE_ANNOT=[],DECODE_SEL=-1;  // v3.3: waveform annotation track
-const ANN_COLOR={info:'#3fb950',warning:'#d29922',danger:'#f85149',address:'#58a6ff',data:'#3fb950',error:'#f85149',crc:'#d2a8ff',start:'#79c0ff',stop:'#39d0d8'};
+// 解码标注按「段类型」分色：帧边界(SOF/EOF)=青、载荷=绿、校验=紫、帧结果=黄、错误=红。
+// 取色规则见 drawDecodeAnnotations：danger 优先红，否则按 kind 段色，不再让 info 盖掉段色。
+const ANN_COLOR={info:'#3fb950',warning:'#d29922',danger:'#f85149',address:'#58a6ff',data:'#3fb950',error:'#f85149',crc:'#d2a8ff',start:'#39d0d8',stop:'#39d0d8',frame:'#d29922'};
+const ANN_LANE={start:0,stop:0,frame:1,data:2,crc:3,address:2,error:4};
 const canvas=document.getElementById('waveCanvas'),ctx=canvas.getContext('2d');
 function switchTab(t){
  currentTab=t;
@@ -1828,29 +1852,47 @@ function drawWave(){
 }
 // v3.3: draw the protocol annotation track below the waveform. Annotations
 // are time intervals from the decoder; every visible one gets a lane so that
-// overlapping frames stay legible. A selected frame is highlighted.
+// overlapping frames stay legible. The decoded value (annotation label) is
+// drawn on the track when there is room; dense frames are thinned per lane to
+// keep text readable. A selected frame is always shown and highlighted.
 function drawDecodeAnnotations(w,h,t,a,b,span){
  if(!DECODE_ANNOT.length||!t.length)return;
- const lanes={};let maxLane=0;
- for(const an of DECODE_ANNOT){
-  const key=an.kind||'data';lanes[key]=(lanes[key]||0)+1;maxLane=Math.max(maxLane,lanes[key]);
- }
- const trackH=Math.min(90,28+maxLane*7),top=h-trackH+18;
- ctx.fillStyle='rgba(13,17,23,.85)';ctx.fillRect(0,top-4,w,trackH);
+ // 每种段类型固定占一个 lane：帧边界/帧结果/载荷/校验/错误互不重叠。
+ // 同一 lane 内（如多个载荷字节）按文字宽度做防重叠抽稀。
+ const usedLanes=new Set();
+ for(const an of DECODE_ANNOT){usedLanes.add(ANN_LANE[an.kind||'data']!==undefined?ANN_LANE[an.kind||'data']:2);}
+ const maxLane=usedLanes.size?Math.max(...usedLanes)+1:1;
+ const laneH=11,maxLanes=Math.max(1,Math.min(maxLane,8));
+ const trackH=Math.min(140,24+maxLanes*laneH),top=h-trackH;
+ ctx.fillStyle='rgba(13,17,23,.88)';ctx.fillRect(0,top,w,trackH);
+ ctx.fillStyle='#8b949e';ctx.font='10px ui-monospace,monospace';ctx.fillText('解码标注',6,top+10);
  const t0=t[a],t1=t[b],tr=Math.max(t1-t0,1e-12);
- const laneByKind={};
+ const lastTextEnd={};
+ ctx.font='9px ui-monospace,monospace';
  DECODE_ANNOT.forEach((an,idx)=>{
   const st=Number(an.start_s),en=Number(an.end_s);
   if(en<t0||st>t1)return;
   const kind=an.kind||'data';
-  const lane=laneByKind[kind]=(laneByKind[kind]||0)+1;
+  const lane=ANN_LANE[kind]!==undefined?ANN_LANE[kind]:2;
   const x0=clamp((st-t0)/tr*(w-1),0,w-1),x1=clamp((en-t0)/tr*(w-1),0,w-1);
-  const color=ANN_COLOR[an.severity]||ANN_COLOR[kind]||'#8b949e';
-  const y=top-1+lane*6;
-  ctx.fillStyle=color;ctx.fillRect(Math.min(x0,x1),y-2,Math.max(2,Math.abs(x1-x0)),3);
-  if(idx===DECODE_SEL){ctx.strokeStyle='#e6edf3';ctx.lineWidth=1;ctx.strokeRect(Math.min(x0,x1)-1,y-4,Math.max(3,Math.abs(x1-x0))+2,7);}
+  // danger 段（校验错/帧错误）强制红；其余按段类型分色，不再被 info 盖成一片绿。
+  const color=an.severity==='danger'?ANN_COLOR.danger:(ANN_COLOR[kind]||ANN_COLOR[an.severity]||'#8b949e');
+  const y=top+22+lane*laneH;
+  const bx=Math.min(x0,x1),bw=Math.max(2,Math.abs(x1-x0));
+  ctx.fillStyle=color;ctx.fillRect(bx,y-7,bw,3);
+  const label=String(an.label||'');
+  if(label){
+   const tw=ctx.measureText(label).width;
+   const lx=clamp(bx+bw/2-tw/2,0,Math.max(0,w-tw));
+   const sel=idx===DECODE_SEL,last=lastTextEnd[lane];
+   if(sel||last===undefined||lx>=last+3){
+    ctx.fillStyle=sel?'#e6edf3':color;
+    ctx.fillText(label,lx,y+2);
+    lastTextEnd[lane]=lx+tw;
+   }
+  }
+  if(idx===DECODE_SEL){ctx.strokeStyle='#e6edf3';ctx.lineWidth=1;ctx.strokeRect(bx-1,y-8,bw+2,11);}
  });
- ctx.fillStyle='#8b949e';ctx.font='10px ui-monospace,monospace';ctx.fillText('解码标注',6,top-7);
 }
 function updateReadout(){
  if(!WAVE)return;
@@ -2050,24 +2092,29 @@ async function resetUsb(){
   if(d.reconnected)refresh();
   usbState(true);
  }catch(e){out('connOut','USB 复位失败：'+e.message);usbState(true);}}
-// 一行看懂当前 USB 状态：是我们在用、空闲可连、还是被别人占着
-let usbStateAt=0;
+// USB 诊断信息只追加到下方输出框（connOut），不在按钮行单独显示状态标签。
+// 周期 tick 内容不变则跳过，避免刷屏覆盖连接/复位的详细诊断。
+let usbStateAt=0,usbLastLine='';
 async function usbState(force){
  if(!force&&Date.now()-usbStateAt<10000)return;
  usbStateAt=Date.now();
- const el=document.getElementById('usbState');
  try{
   const d=await j('/api/v1/usb/diagnostics');
-  let text='USB —',cls='';
-  if(d.service_holds_handle){text='USB 正常（本服务在用）';cls='ok';}
-  else if(d.held_elsewhere){text='USB 被其他进程占用';cls='bad';}
-  else if(d.usable_here){text='USB 空闲，可连接';cls='warn';}
-  else if(!d.interface_count){text='USB 未发现设备';cls='';}
-  else {text='USB 未知';cls='warn';}
-  el.textContent=text;
-  el.className='usbChip '+cls;
-  el.title=(d.note||d.holder_hint||'')||('接口数 '+(d.interface_count||0));
- }catch(e){el.textContent='USB 状态读取失败';el.className='usbChip warn';}}
+  let text='USB —';
+  if(d.service_holds_handle)text='USB 正常（本服务在用）';
+  else if(d.held_elsewhere)text='USB 被其他进程占用';
+  else if(d.usable_here)text='USB 空闲，可连接';
+  else if(!d.interface_count)text='USB 未发现设备';
+  else text='USB 未知';
+  const detail=(d.note||d.holder_hint||'')||('接口数 '+(d.interface_count||0));
+  const line='[USB] '+text+' · '+detail;
+  if(!force&&line===usbLastLine)return;
+  usbLastLine=line;
+  const el=document.getElementById('connOut');
+  if(!el)return;
+  const prev=el.textContent.length>4000?'':el.textContent.trimEnd();
+  el.textContent=(prev?prev+String.fromCharCode(10):'')+line;
+ }catch(e){}}
 async function openRemoteControl(){
  const ip=document.getElementById('connIp').value.trim();
  try{
@@ -2166,8 +2213,9 @@ async function fillDefaultSrate(){
  const input=document.getElementById('recSrate'),hint=document.getElementById('srateHint');
  if(!input||srateTouched)return;
  try{const d=await j('/api/v1/acquire/default-srate');
-  if(d.ok&&d.srate_hz>0){input.value=d.srate_hz;
-   if(hint)hint.textContent='SDK 默认上限 '+d.srate_hz+' Hz（'+d.basis+'）；实际值以回读为准。';}
+  const hz=d.recommended_hz||d.srate_hz;
+  if(d.ok&&hz>0){input.value=hz;
+   if(hint)hint.textContent='推荐 '+hz+' Hz（链路上限 '+d.srate_hz+' Hz）'+(d.warning?('；'+d.warning):'')+'；实际值以回读为准。';}
  }catch(e){}}
 async function syncStart(){
  const rules=collectRules();
@@ -2243,7 +2291,7 @@ async function startRec(){
  if(document.getElementById('btnStartRec').disabled)return;
  const shot=document.getElementById('recShot').checked;
  const hz=parseFloat(document.getElementById('recSrate').value);
- const req={interval_ms:parseInt(document.getElementById('interval').value),duration_s:parseFloat(document.getElementById('duration').value),waveform_channels:selectedRecChannels(),capture_screen:shot,mode:document.getElementById('recMode').value,waveform_points:parseInt(document.getElementById('recPoints').value)||1000};
+ const req={interval_ms:parseInt(document.getElementById('interval').value),duration_s:parseFloat(document.getElementById('duration').value),waveform_channels:selectedRecChannels(),capture_screen:shot,mode:document.getElementById('recMode').value,waveform_points:parseInt(document.getElementById('recPoints').value)||20000};
  if(hz>0)req.srate_hz=hz;
  setRecordButtons('none',true);out('recOut','启动远程录制中…');
  try{
@@ -2892,10 +2940,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def _decode_preview(self, body: dict[str, Any]) -> dict[str, Any]:
         wf = self._decode_waveform(body)
-        return self.service.decoder_service.decode_waveform(
+        result = self.service.decoder_service.decode_waveform(
             wf, decoder=str(body.get("decoder") or ""),
             params=body.get("params") if isinstance(body.get("params"), dict) else None,
         )
+        # 预览接口本身成功（波形已加载、解析器已执行）。解码层面的问题
+        # （校验错/缺SOF/EOF/采样率不足）属于"结果内容"，保留在 errors/
+        # warnings 与红色标注里，不能当成接口失败——否则前端会在 !ok 时
+        # 直接返回，导致用户看不到红色"缺啥"标注。
+        result["ok"] = True
+        return result
 
     def _decode_run(self, body: dict[str, Any]) -> dict[str, Any]:
         wf = self._decode_waveform(body)

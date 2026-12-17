@@ -27,6 +27,7 @@ _DEFAULT_STATE = {
     ":TIMEBASE:MAIN:SCALE?": "1.000000E-2",
     ":WAVEFORM:MODE?": "NORM",
     ":WAVEFORM:POINTS?": "1000",
+    ":WAVEFORM:FORMAT?": "WORD",
 }
 
 
@@ -72,6 +73,8 @@ class FakeScope:
             self.state[":WAVEFORM:POINTS?"] = str(self.waveform_points)
         elif upper.startswith(":WAVEFORM:MODE "):
             self.state[":WAVEFORM:MODE?"] = cmd.split(maxsplit=1)[1]
+        elif upper.startswith(":WAVEFORM:FORMAT "):
+            self.state[":WAVEFORM:FORMAT?"] = cmd.split(maxsplit=1)[1]
         elif upper.startswith(":TIMEBASE:MAIN:SCALE "):
             scale = float(cmd.split(maxsplit=1)[1])
             self.state[":TIMEBASE:MAIN:SCALE?"] = f"{scale:.6E}"
@@ -98,7 +101,10 @@ class FakeScope:
                 int(32768 + 1000 * math.sin(i / 20))
                 for i in range(self.waveform_points)
             ]
-            payload = b"".join(c.to_bytes(2, "little") for c in codes)
+            if self.state.get(":WAVEFORM:FORMAT?", "WORD").upper() == "BYTE":
+                payload = bytes(c & 0xFF for c in codes)
+            else:
+                payload = b"".join(c.to_bytes(2, "little") for c in codes)
             return build_binary_block(payload)
         return build_binary_block(PNG_BYTES)
 

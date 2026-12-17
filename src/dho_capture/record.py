@@ -101,6 +101,7 @@ def record_screen(
     waveform_points: int = 1000,
     waveform_format: str = "csv",
     waveform_mode: str = "NORMal",
+    waveform_read_format: str = "WORD",
     capture_screen: bool = True,
 ) -> RecordResult:
     """Record waveform samples (and optionally screenshots) on a timer.
@@ -115,12 +116,17 @@ def record_screen(
     ``frame_000004_ch1.csv``). Each frame entry records the corresponding
     waveform files in its ``waveforms`` field. Screen capture is optional via
     ``capture_screen``; when False no PNG is produced and each frame entry
-    carries only the waveform data (``file`` is null).
+    carries only the waveform data (``file`` is null). ``waveform_format`` is
+    the output file type (csv/json/tsv); ``waveform_read_format`` is the SCPI
+    transfer type (BYTE/WORD), where BYTE halves the USB/LAN bandwidth.
     """
     out = Path(session_dir)
     out.mkdir(parents=True, exist_ok=True)
     fmt = fmt.upper()
     wave_fmt = waveform_format.lower().lstrip(".")
+    read_fmt = str(waveform_read_format).upper()
+    if read_fmt not in ("BYTE", "WORD"):
+        raise DhoCaptureError("waveform_read_format must be BYTE or WORD")
     wave_channels = list(waveform_channels or [])
     mode = next((m for m in VALID_MODES if m.upper() == str(waveform_mode).upper()), None)
     if mode is None:
@@ -193,7 +199,7 @@ def record_screen(
                                 transport,
                                 channel=channel,
                                 mode=mode,
-                                fmt="WORD",
+                                fmt=read_fmt,
                                 points=waveform_points,
                             )
                             wname = _wave_name(seq, channel, wave_fmt)
@@ -267,6 +273,7 @@ def record_screen(
         **result.as_dict(),
         "format": fmt,
         "frames": frames,
+        "waveform_read_format": read_fmt,
     }
     (out / "session.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"

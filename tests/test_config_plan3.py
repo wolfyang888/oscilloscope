@@ -1,6 +1,7 @@
 """plan3 v3 configuration sections and endpoint abstractions."""
 
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -192,3 +193,17 @@ def test_scope_transport_endpoint_serializes_and_adapts():
     assert CAP_READ_BYTES == "read_bytes"
     assert CAP_READ_LINES == "read_lines"
     assert CAP_SEND_PATTERN == "send_pattern"
+
+
+def test_example_config_defaults_for_lsulc_realtime_record():
+    cfg = load_config(
+        Path(__file__).resolve().parents[1] / "examples" / "config.toml"
+    )
+    rs = cfg.record_screen
+    assert rs.waveform_mode == "RAW"
+    assert rs.waveform_points == 20000
+    assert rs.waveform_read_format == "BYTE"
+    assert rs.target_srate_hz == 5_000_000
+    assert rs.decode_min_srate_hz == 2_000_000
+    assert cfg.decode.decoder == "lsulc"
+    assert cfg.decode.params["pps"] == "auto"

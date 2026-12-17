@@ -67,9 +67,13 @@ def test_max_supported_srate_uses_interface_bandwidth_table(tmp_path):
     service = _service(tmp_path)
     default = service.max_supported_srate()
     assert default["srate_hz"] == 6_250_000
+    assert default["recommended_hz"] == 5_000_000
     assert "待设备实测" in default["basis"]
     service.config.connection.mode = "lan_socket"
-    assert service.max_supported_srate()["srate_hz"] == 1_250_000
+    lan = service.max_supported_srate()
+    assert lan["srate_hz"] == 1_250_000
+    assert lan["recommended_hz"] == 1_250_000
+    assert "低于 LSULC 解码下限" in lan["warning"]
 
 
 def test_sender_config_api_updates_live_config(tmp_path):
@@ -384,6 +388,8 @@ def test_screen_recording_defaults_to_waveform_only(tmp_path):
     )
     assert started["capture_screen"] is False
     assert started["waveform_channels"] == ["CHANnel1"], "默认必须录波形 CH1"
+    assert started["waveform_read_format"] == "BYTE"
+    assert started["srate"]["requested_hz"] == 5_000_000
     service.job.thread.join(timeout=10)
 
     s = next(x for x in service.list_record_sessions()["sessions"] if x["name"] == "s_default")

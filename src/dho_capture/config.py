@@ -50,6 +50,15 @@ class RecordScreenConfig:
     waveform_channels: list[str] = field(default_factory=list)
     waveform_points: int = 1000
     waveform_mode: str = "NORMal"  # NORMal | RAW
+    # SCPI waveform transfer format. BYTE halves the bandwidth of WORD and is
+    # the default for real-time LSULC capture; output files stay csv/json/tsv
+    # as selected by [storage].format.
+    waveform_read_format: str = "BYTE"
+    # Preferred scope sample rate for remote recording. 5 MHz satisfies the
+    # LSULC 1IN2 timing with margin while staying inside the USB BYTE budget.
+    target_srate_hz: int = 5_000_000
+    # Below this rate LSULC symbols cannot be resolved reliably.
+    decode_min_srate_hz: int = 2_000_000
 
 
 @dataclass
@@ -236,6 +245,9 @@ class ReceiverAcquireConfig:
     # 0 = fill in DHO924S SDK's highest supported rate at runtime (plan3 §6.1).
     srate_hz: int = 0
     points: int = 1000
+    waveform_read_format: str = "BYTE"
+    target_srate_hz: int = 5_000_000
+    decode_min_srate_hz: int = 2_000_000
     waveform_channels: list[str] = field(default_factory=lambda: ["CHANnel1"])
     record_screen: bool = False
 
@@ -454,10 +466,24 @@ def load_config(path: str | Path) -> Config:
             "receiver.mode")
     _choice(receiver.acquire.waveform_mode, ("normal", "raw"),
             "receiver.acquire.waveform_mode")
+    if receiver.acquire.waveform_read_format.upper() not in ("BYTE", "WORD"):
+        raise ConfigError(
+            "[receiver.acquire] waveform_read_format must be BYTE or WORD, got "
+            f"{receiver.acquire.waveform_read_format!r}"
+        )
+    receiver.acquire.waveform_read_format = receiver.acquire.waveform_read_format.upper()
 
     storage = _build(StorageConfig, section("storage"), "storage")
     if storage.format.lower() not in ("csv", "json", "tsv"):
         raise ConfigError(f"[storage] format must be csv, json or tsv, got {storage.format!r}")
+
+    record_screen = _build(RecordScreenConfig, record_data, "record_screen")
+    if record_screen.waveform_read_format.upper() not in ("BYTE", "WORD"):
+        raise ConfigError(
+            "[record_screen] waveform_read_format must be BYTE or WORD, got "
+            f"{record_screen.waveform_read_format!r}"
+        )
+    record_screen.waveform_read_format = record_screen.waveform_read_format.upper()
 
     # ---- plan3 v3.3 [decode] ---------------------------------------
     decode_raw = section("decode")
@@ -472,7 +498,7 @@ def load_config(path: str | Path) -> Config:
         connection=_build(ConnectionConfig, conn_data, "connection"),
         trigger=trigger,
         capture=_build(CaptureConfig, section("capture"), "capture"),
-        record_screen=_build(RecordScreenConfig, record_data, "record_screen"),
+        record_screen=record_screen,
         record_waveform=_build(RecordWaveformConfig, section("record_waveform"), "record_waveform"),
         waveform=_build(WaveformConfig, section("waveform"), "waveform"),
         storage=storage,

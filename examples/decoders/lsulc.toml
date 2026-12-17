@@ -1,0 +1,5 @@
+[decoder]
+name = "lsulc"
+module = "lsulc"
+factory = "create_decoder"
+enabled = true

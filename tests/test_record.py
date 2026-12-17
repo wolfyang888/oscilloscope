@@ -253,3 +253,20 @@ def test_record_screen_keeps_waveform_when_screenshot_fails(tmp_path):
     assert all(f["waveforms"] for f in data["frames"])
     assert any("screen" in e for e in data["errors"])
     assert sorted(p.name for p in session.glob("frame_*.csv"))
+
+
+def test_record_screen_uses_configured_scpi_read_format(tmp_path):
+    scope = FakeScope()
+    record_screen(
+        scope,
+        tmp_path / "s_byte",
+        interval_ms=10,
+        duration_s=2.0,
+        max_frames=1,
+        waveform_channels=["CHANnel1"],
+        waveform_points=32,
+        waveform_read_format="BYTE",
+    )
+    assert ":WAVeform:FORMat BYTE" in scope.writes
+    data = json.loads((tmp_path / "s_byte" / "session.json").read_text(encoding="utf-8"))
+    assert data["waveform_read_format"] == "BYTE"

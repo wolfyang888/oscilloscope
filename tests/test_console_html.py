@@ -271,6 +271,34 @@ def test_protocol_decode_panel_and_annotations():
     assert CONSOLE_HTML.index('id="decodeCard"') < CONSOLE_HTML.index('id="vsplit"')
 
 
+def test_decode_annotations_draw_value_text():
+    """解码标注轨道在色块旁绘制解码值，并做防重叠抽稀。"""
+    js = CONSOLE_HTML
+    assert "function drawDecodeAnnotations" in js
+    # 绘制 label 文本（解码值本身），并用 measureText 做同 lane 防重叠
+    assert "const label=String(an.label||'')" in js
+    assert "ctx.measureText(label).width" in js
+    assert "ctx.fillText(label,lx,y+2)" in js
+    assert "lastTextEnd[lane]" in js
+
+
+def test_decode_annotations_segment_colors_and_lanes():
+    """帧边界/载荷/校验/错误各用独立颜色与固定 lane，段间不重叠。"""
+    js = CONSOLE_HTML
+    # 段类型 → 固定 lane 映射（不同段永不共 lane）
+    assert "const ANN_LANE={start:0,stop:0,frame:1,data:2,crc:3,address:2,error:4}" in js
+    assert "const lane=ANN_LANE[kind]!==undefined?ANN_LANE[kind]:2" in js
+    # 四类段色：帧边界青(SOF/EOF 同色)、载荷绿、校验紫、帧结果黄、错误红
+    assert "start:'#39d0d8',stop:'#39d0d8'" in js
+    assert "data:'#3fb950'" in js
+    assert "crc:'#d2a8ff'" in js
+    assert "frame:'#d29922'" in js
+    # danger 优先红，其余按段 kind 取色（不再让 info 盖掉段色）
+    assert "an.severity==='danger'?ANN_COLOR.danger:(ANN_COLOR[kind]||ANN_COLOR[an.severity]" in js
+    # 图例同步四段色
+    assert "帧边界(SOF/EOF)" in js and "载荷" in js and "校验" in js
+
+
 def test_local_recording_panel_and_wiring():
     """plan4 scenario 4: local-record button, status, unified stop, APIs."""
     from dho_capture.server import CONSOLE_HTML

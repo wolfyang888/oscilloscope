@@ -32,8 +32,14 @@ duration_s = 10
 wait_trigger = false
 # 每帧读取的波形通道。Web 控制台默认只录波形（截图可选），留空时默认 CH1；
 # CLI record-screen 仍只录屏幕。前端勾选框可覆盖此项。
-waveform_channels = []
-waveform_points = 1000
+waveform_channels = ["CHANnel1"]
+# LSULC 解码 + USB 近实时回传的推荐组合：
+# RAW 取全采样内存；20000 点 @5MHz = 4ms 时窗；BYTE 每点 1 字节，带宽减半。
+waveform_points = 20000
+waveform_mode = "RAW"
+waveform_read_format = "BYTE"
+target_srate_hz = 5000000
+decode_min_srate_hz = 2000000
 
 [record_waveform]
 frames = 100
@@ -42,8 +48,8 @@ enable = true
 
 [waveform]
 channel = "CHANnel1"
-mode = "NORMal"
-format = "WORD"
+mode = "RAW"
+format = "BYTE"
 
 [storage]
 waveform_dir = "captures/waveforms"   # 波形快照目录
@@ -51,6 +57,18 @@ sample_dir = "captures/samples"       # 光标采样点目录
 format = "csv"                        # csv | json | tsv
 snapshot_points = 20000               # 外部停止时 RAW 读取点数
 preview_points = 4000                 # NORMal 预览点数
+
+# 协议解析（plan3 v3.3）：内置 uart + 第三方插件（examples/decoders 下有
+# modbus_rtu / sigrok_bridge，各自 *.toml 描述文件）。plugin_dirs 仅被扫描，
+# 只有列在 enabled_plugins 白名单里的插件才会真正导入；"*" 表示全部启用。
+[decode]
+decoder = "lsulc"                      # 默认解析器（本项目当前目标协议）
+plugin_dirs = ["examples/decoders"]    # 插件目录（相对当前工作目录）
+enabled_plugins = ["modbus_rtu", "lsulc"]  # 白名单；如需 sigrok_bridge 加入此项
+
+[decode.params]
+pps = "auto"
+timer_hz = 13560000.0                  # LSULC.h 的 tick 换算基准
 
 [http]
 enable = true
