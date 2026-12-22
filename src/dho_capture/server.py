@@ -1641,7 +1641,7 @@ CONSOLE_HTML = """<!doctype html>
     </div>
     <canvas id="waveCanvas" tabindex="0"></canvas>
     <div class="readout" id="wvReadout">未加载波形。点击「读取当前波形」或「外部停止并快照」。</div>
-    <div class="hint">鼠标拖动平移 · 滚轮缩放 · 方向键移动光标 · Shift+方向键单步 · +/- 缩放 · Home/End 跳到两端</div>
+    <div class="hint">时间以触发点为零点，负值表示触发前的采样 · 鼠标拖动平移 · 滚轮缩放 · 方向键移动光标 · Shift+方向键单步 · +/- 缩放 · Home/End 跳到两端</div>
     <div class="row">
      <button class="warn" onclick="waveExternalStop()">外部停止并快照</button>
      <button onclick="waveSnapshot()">保存当前波形</button>
@@ -1880,12 +1880,24 @@ function setWave(data){
  WAVE=normalized;cursor=Math.floor(normalized.points/2);view={a:0,b:normalized.points-1};
  fitCanvas();drawWave();updateReadout();
 }
+// Exact min/max of each visible channel over the current view window,
+// refreshed on every zoom/pan so the readout follows the waveform dynamically.
+let WAVE_STATS=[];
+function computeStats(series,a,b){
+ return series.map((s,si)=>{
+  const vv=s.voltages;let mn=Infinity,mx=-Infinity;
+  for(let i=a;i<=b;i++){const v=vv[i];if(v<mn)mn=v;if(v>mx)mx=v;}
+  return {channel:s.channel,min:mn===Infinity?0:mn,max:mx===-Infinity?0:mx,
+          color:colorOf(s.channel,si)};
+ });
+}
 function drawWave(){
  const w=canvas.width,h=canvas.height;
  ctx.fillStyle='#0d1117';ctx.fillRect(0,0,w,h);
  if(!WAVE||!WAVE.points){ctx.fillStyle='#8b949e';ctx.font='13px sans-serif';ctx.fillText('等待波形数据…',20,30);return;}
  const series=seriesList(),t=WAVE.times,n=WAVE.points;
  const a=clamp(Math.floor(view.a),0,n-1),b=clamp(Math.ceil(view.b),a+1,n-1);
+ WAVE_STATS=computeStats(series,a,b);
  let lo=Infinity,hi=-Infinity;
  const step=Math.max(1,Math.floor((b-a)/4000));
  for(const s of series){const vv=s.voltages;for(let i=a;i<=b;i+=step){if(vv[i]<lo)lo=vv[i];if(vv[i]>hi)hi=vv[i];}}
@@ -1994,7 +2006,9 @@ function updateReadout(){
  const dt=Number(WAVE.preamble&&WAVE.preamble.xincrement)||
           (WAVE.times&&WAVE.times.length>1?WAVE.times[1]-WAVE.times[0]:0);
  const rate=dt>0?'采样率 '+fmtRate(1/dt)+'　':'';
- const head=rate+'索引 '+i+'/'+WAVE.points+'    时间 '+fmtTime(WAVE.times[i])+'    间隔 '+fmtTime(dt)+'　';
+ const stats=WAVE_STATS.map(x=>'<span style="color:'+x.color+'">'+x.channel.replace('CHANnel','CH')+
+  ' 最大 '+x.max.toFixed(3)+' V 最小 '+x.min.toFixed(3)+' V</span>').join('　');
+ const head=rate+(stats?stats+'　':'')+'索引 '+i+'/'+WAVE.points+'    时间 '+fmtTime(WAVE.times[i])+'    间隔 '+fmtTime(dt)+'　';
  // 每个通道的数值按示波器标准色显示，与曲线/图例一致
  const vals=seriesList().map((s,si)=>'<span style="color:'+colorOf(s.channel,si)+'">'+s.channel.replace('CHANnel','CH')+'='+s.voltages[i].toFixed(5)+'V</span>').join('　');
  document.getElementById('wvReadout').innerHTML=head+vals;
