@@ -1381,6 +1381,47 @@ class ScopeService:
                         "frame": seq,
                         "source": "recorded_session",
                     })
+        # Device-saved captures (e.g. captures/session_20261222_150000/) have
+        # no session.json because they were written by :SAVE:WAVeform on the
+        # scope, not by this app.  Discover their native Rigol CSVs so the
+        # "刷新列表" dropdown can load and decode them directly.
+        known = {str(e.get("file") or "") for e in entries}
+        for session_dir in sorted(root.glob("session_*/")):
+            if (session_dir / "session.json").exists():
+                continue
+            for csv_path in sorted(session_dir.glob("*.csv")):
+                rel = f"{session_dir.name}/{csv_path.name}"
+                if rel in known:
+                    continue
+                try:
+                    with csv_path.open("r", encoding="utf-8", errors="replace") as fh:
+                        header = fh.readline()
+                        points = sum(1 for _ in fh)
+                except OSError:
+                    continue
+                match = re.match(r"^\s*CH(\d+)V\b", header, re.IGNORECASE)
+                if not match:
+                    continue
+                tinc = re.search(r"tInc\s*=\s*([-+0-9.eE]+)", header, re.IGNORECASE)
+                try:
+                    saved_at = time.strftime(
+                        "%Y-%m-%dT%H:%M:%S", time.localtime(csv_path.stat().st_mtime)
+                    )
+                except OSError:
+                    saved_at = ""
+                entries.append({
+                    "id": rel,
+                    "file": rel,
+                    "channel": f"CHANnel{match.group(1)}",
+                    "mode": "RAW",
+                    "format": "csv",
+                    "points": points,
+                    "saved_at": saved_at,
+                    "xincrement": float(tinc.group(1)) if tinc else 0,
+                    "group": session_dir.name,
+                    "session": session_dir.name,
+                    "source": "device_csv",
+                })
         return {"ok": True, "count": len(entries), "snapshots": entries}
 
     def load_snapshot(self, name: str) -> dict[str, Any]:

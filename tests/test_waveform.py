@@ -10,6 +10,7 @@ from dho_capture.waveform import (
     Waveform,
     candles_to_csv,
     read_waveform,
+    read_waveform_file,
     samples_to_candles,
 )
 from dho_capture.utils.ieee488 import build_binary_block
@@ -118,6 +119,23 @@ def test_candles_to_csv():
 def test_window_validation():
     with pytest.raises(ValueError, match="window"):
         samples_to_candles([1.0, 2.0], window=1)
+
+
+def test_read_rigol_native_csv(tmp_path):
+    p = tmp_path / "dizhuxiaxing0.csv"
+    p.write_text(
+        "CH1V,t0 =-3.160000e-03, tInc = 6.400000e-09,\n"
+        "+4.663600e+01,,\n"
+        "+4.675333e+01,,\n",
+        encoding="utf-8",
+    )
+    wf = read_waveform_file(p)
+    assert wf.channel == "CHANnel1"
+    assert wf.mode == "RAW"
+    assert wf.voltages_v == pytest.approx([46.636, 46.75333])
+    assert wf.times_s == pytest.approx([-3.16e-3, -3.16e-3 + 6.4e-9])
+    assert wf.preamble.xincrement == pytest.approx(6.4e-9)
+    assert wf.preamble.xorigin == pytest.approx(-3.16e-3)
 
 
 def test_invalid_mode_and_format():

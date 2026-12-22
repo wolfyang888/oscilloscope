@@ -10,10 +10,12 @@
 本插件把波形逻辑电平还原成宽度序列，再按固件的 2*SOF、EOF、容差 ±Delta 规则
 切帧，最后按 ``tempValue |= j << (2*k)`` 还原字节并做累加和校验。
 
-注意：固件配置表里的 SOFTime/Data0Time/EOFTime 是低相位时间；本解码器比较的
-是捕获到的完整周期，因此周期基准 = PulseTime + 表中的时间值。定时器时钟默认
-13.56 MHz（LSULC.h 的注释基准），如果现场固件被配置成其他捕获时钟，可通过
-``timer_hz`` 参数修正。
+注意：固件配置表里的 SOFTime/Data0Time/EOFTime 是完整周期（含高脉冲），
+高电平基准才是 PulseTime。DHO924S 真实采集（156.25 MSa/s，200K 档，
+13.56 MHz 定时器）实测：SOF 完整周期 282 tick、2×SOF 为 564 tick、
+EOF 完整周期 402 tick、码元间隔 30 tick，与下表 200K 行逐项吻合。
+定时器时钟默认 13.56 MHz（LSULC.h 的注释基准），如果现场固件被配置成
+其他捕获时钟，可通过 ``timer_hz`` 参数修正。
 """
 
 from __future__ import annotations
@@ -71,15 +73,15 @@ class _Pair:
 
 
 def _pps_config(pps: str, sof_period: int | None = None) -> tuple[str, dict[str, int]]:
-    """Resolve auto PPS from a detected SOF *full period*."""
+    """Resolve auto PPS from a detected 2xSOF *full period*."""
     if pps != "auto":
         return pps, _PPS_TABLE[pps]
     if sof_period is None:
         return "200K", _PPS_TABLE["200K"]
     best_name = "200K"
-    best_err = abs(sof_period - (_PPS_TABLE["200K"]["pulse"] + _PPS_TABLE["200K"]["sof_low"]))
+    best_err = abs(sof_period - 2 * _PPS_TABLE["200K"]["sof_low"])
     for name, cfg in _PPS_TABLE.items():
-        expected = cfg["pulse"] + cfg["sof_low"]
+        expected = 2 * cfg["sof_low"]
         err = abs(sof_period - expected)
         if err < best_err:
             best_name, best_err = name, err
@@ -230,8 +232,8 @@ class LsulcDecoder:
             pps_name, cfg = _pps_config(str(p["pps"]), sof_period)
             interval = cfg["interval"]
             delta = cfg["delta"]
-            period_base = cfg["pulse"] + cfg["sof_low"]
-            eof_period = cfg["pulse"] + cfg["eof_low"]
+            period_base = cfg["sof_low"]
+            eof_period = cfg["eof_low"]
             data_start = sof_abs + 1 + int(p["skip_sof_pairs"])
             if data_start >= len(pairs):
                 break

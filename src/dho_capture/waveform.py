@@ -18,6 +18,7 @@ import csv
 import io
 import json
 import math
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol, Sequence
@@ -309,8 +310,50 @@ def write_waveform(wf: Waveform, path: str | Path, fmt: str | None = None) -> Pa
     return target
 
 
+_RIGOL_CSV_HEADER = re.compile(r"^\s*CH(\d+)V\b", re.IGNORECASE)
+
+
+def _read_rigol_csv(text: str) -> Waveform | None:
+    """Parse a CSV saved directly by a Rigol DHO900 scope.
+
+    The header looks like ``CH1V,t0 =-3.160000e-03, tInc = 6.400000e-09,`` and
+    each following row is ``+4.663600e+01,,`` (one column per enabled channel,
+    unused columns empty).  Only the first column is read here; time is
+    reconstructed from ``t0`` and ``tInc``.
+    """
+    lines = text.splitlines()
+    if not lines:
+        return None
+    match = _RIGOL_CSV_HEADER.match(lines[0])
+    if not match:
+        return None
+    t0_match = re.search(r"t0\s*=\s*([-+0-9.eE]+)", lines[0], re.IGNORECASE)
+    dt_match = re.search(r"tInc\s*=\s*([-+0-9.eE]+)", lines[0], re.IGNORECASE)
+    if not (t0_match and dt_match):
+        return None
+    t0, dt = float(t0_match.group(1)), float(dt_match.group(1))
+    voltages: list[float] = []
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        try:
+            voltages.append(float(line.split(",", 1)[0].strip()))
+        except ValueError:
+            continue
+    pre = Preamble(
+        format=2, type=2, points=len(voltages), count=1,
+        xincrement=dt, xorigin=t0, xreference=0.0,
+        yincrement=0.0, yorigin=0.0, yreference=0.0,
+    )
+    return Waveform(
+        channel=f"CHANnel{match.group(1)}", mode="RAW", fmt="ASCii",
+        times_s=[t0 + i * dt for i in range(len(voltages))],
+        voltages_v=voltages, preamble=pre,
+    )
+
+
 def read_waveform_file(path: str | Path) -> Waveform:
-    """Load a waveform previously written by :func:`write_waveform`."""
+    """Load a waveform written by :func:`write_waveform` or saved by the scope."""
     source = Path(path)
     fmt = source.suffix.lstrip(".").lower()
     text = source.read_text(encoding="utf-8")
@@ -318,6 +361,9 @@ def read_waveform_file(path: str | Path) -> Waveform:
         data = json.loads(text)
         meta, samples = data["meta"], data["samples"]
     elif fmt in ("csv", "tsv"):
+        rigol = _read_rigol_csv(text)
+        if rigol is not None:
+            return rigol
         delimiter = "\t" if fmt == "tsv" else ","
         meta: dict[str, Any] = {"preamble": {}}
         body: list[str] = []

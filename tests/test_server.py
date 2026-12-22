@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
@@ -806,6 +807,34 @@ def test_recorded_session_frames_are_selectable_snapshots(tmp_path):
 
     # Plain snapshots keep working with their short names.
     assert service.load_snapshot(saved["file"])["points"] == 64
+
+
+def test_list_snapshots_discovers_device_saved_csv(tmp_path):
+    """A scope-saved session without session.json must still appear in 刷新列表."""
+    service = _service(tmp_path)
+    session = tmp_path / "session_20261222_150000"
+    session.mkdir()
+    csv_path = session / "dizhuxiaxing0.csv"
+    csv_path.write_text(
+        "CH1V,t0 =-3.160000e-03, tInc = 6.400000e-09,\n"
+        "+4.663600e+01,,\n"
+        "+4.675333e+01,,\n",
+        encoding="utf-8",
+    )
+    (session / "notes.txt").write_text("ignored", encoding="utf-8")
+
+    entries = service.list_snapshots()["snapshots"]
+    entry = next(e for e in entries if e.get("source") == "device_csv")
+    assert entry["file"] == "session_20261222_150000/dizhuxiaxing0.csv"
+    assert entry["channel"] == "CHANnel1"
+    assert entry["points"] == 2
+    assert entry["xincrement"] == pytest.approx(6.4e-9)
+    assert entry["group"] == "session_20261222_150000"
+
+    loaded = service.load_snapshot(quote(entry["file"], safe=""))
+    assert loaded["points"] == 2
+    assert loaded["voltages"] == pytest.approx([46.636, 46.75333])
+    assert loaded["times"][1] - loaded["times"][0] == pytest.approx(6.4e-9)
 
 
 def test_load_snapshot_rejects_paths_outside_captures(tmp_path):

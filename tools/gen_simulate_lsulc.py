@@ -21,11 +21,12 @@ import sys
 from pathlib import Path
 
 # 固件常量（LSULC.c，PPS_CH_2 200K 档，13.56 MHz 定时器）
+# 按 DHO924S 真实采集校准：SOF/EOF 表值是完整周期（含高脉冲），不是低相位时间。
 TIMER_HZ = 13_560_000.0
-PULSE = 96          # 固定高脉冲 / 半周期基准
-DATA0 = 282         # SOF 低相位 + PULSE = 378 tick 完整周期
+PULSE = 96          # 固定高脉冲基准
+DATA0 = 282         # SOF 完整周期（低相位 = DATA0 - PULSE = 186 tick）
 INTERVAL = 30       # 2-bit 码元间隔
-EOF_LOW = 402       # PULSE + EOF_LOW = 498 tick EOF 周期
+EOF_LOW = 402       # EOF 完整周期（低相位 = EOF_LOW - PULSE = 306 tick）
 
 
 def _checksum(data: list[int]) -> int:
@@ -35,9 +36,11 @@ def _checksum(data: list[int]) -> int:
 def _tick_pairs(payload: list[int]) -> list[tuple[int, int]]:
     """按 PWMDataEncode1IN2_Normal 规则构造 (high_tick, low_tick) 序列。"""
     body = payload + [_checksum(payload)]
+    sof_high = PULSE + 2 * INTERVAL  # 真实帧的 2×SOF 高脉冲为 156 tick
     pairs = [
-        (PULSE, PULSE),   # 初始同步沿，供 2×SOF 检测
-        (PULSE, DATA0),   # SOF，完整周期 378
+        (PULSE, PULSE),                       # 初始同步沿，周期 192
+        *[(PULSE, DATA0 - PULSE)] * 4,        # 前导 282 tick 周期（真实采集可见）
+        (sof_high, 2 * DATA0 - sof_high),     # SOF，完整周期 2×282 = 564
     ]
     for byte in body:
         # DecodeCapData 的 4 个观测量对应字节 bit0..7：
@@ -46,10 +49,10 @@ def _tick_pairs(payload: list[int]) -> list[tuple[int, int]]:
         for k in range(2):
             j_period = (byte >> (2 * k)) & 0x03
             j_high = (byte >> (2 * (k + 2))) & 0x03
-            period = PULSE + DATA0 + INTERVAL * j_period
+            period = DATA0 + INTERVAL * j_period
             high = PULSE + INTERVAL * j_high
             pairs.append((high, period - high))
-    pairs.append((PULSE, EOF_LOW))  # EOF，完整周期 498
+    pairs.append((PULSE, EOF_LOW - PULSE))  # EOF，完整周期 402
     return pairs
 
 
