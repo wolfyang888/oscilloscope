@@ -829,7 +829,7 @@ def test_list_snapshots_discovers_device_saved_csv(tmp_path):
     assert entry["channel"] == "CHANnel1"
     assert entry["points"] == 2
     assert entry["xincrement"] == pytest.approx(6.4e-9)
-    assert entry["group"] == "session_20261222_150000"
+    assert entry["group"] == "session_20261222_150000/dizhuxiaxing0"
     # The scope RTC is unset (mtime 2013), so ordering must follow the
     # session_YYYYMMDD_HHMMSS directory name, not the file mtime.
     assert entry["saved_at"].startswith("2026-12-22T15:00:00")
@@ -838,6 +838,21 @@ def test_list_snapshots_discovers_device_saved_csv(tmp_path):
     assert loaded["points"] == 2
     assert loaded["voltages"] == pytest.approx([46.636, 46.75333])
     assert loaded["times"][1] - loaded["times"][0] == pytest.approx(6.4e-9)
+
+    # A second capture with a different t0 must get its own dropdown entry.
+    (session / "dizhuxiaxing1.csv").write_text(
+        "CH1V,t0 =-2.808000e-03, tInc = 6.400000e-09,\n"
+        "+4.663600e+01,,\n"
+        "+4.675333e+01,,\n",
+        encoding="utf-8",
+    )
+    entries = service.list_snapshots()["snapshots"]
+    device = [e for e in entries if e.get("source") == "device_csv"]
+    assert len(device) == 2
+    assert {e["group"] for e in device} == {
+        "session_20261222_150000/dizhuxiaxing0",
+        "session_20261222_150000/dizhuxiaxing1",
+    }
 
 
 def test_load_snapshot_rejects_paths_outside_captures(tmp_path):

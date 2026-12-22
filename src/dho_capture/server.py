@@ -1389,6 +1389,26 @@ class ScopeService:
         for session_dir in sorted(root.glob("session_*/")):
             if (session_dir / "session.json").exists():
                 continue
+            # The scope's RTC is often unset (files carry a 2013 mtime), so
+            # the filesystem timestamp would push a brand-new capture to the
+            # bottom of the dropdown. Trust the session_YYYYMMDD_HHMMSS
+            # directory name written when the files were copied off the
+            # device; fall back to mtime only for non-standard names.
+            stamp = re.fullmatch(r"session_(\d{8})_(\d{6})", session_dir.name)
+            if stamp:
+                try:
+                    session_saved_at = time.strftime(
+                        "%Y-%m-%dT%H:%M:%S",
+                        time.strptime("".join(stamp.groups()), "%Y%m%d%H%M%S"),
+                    )
+                except ValueError:
+                    session_saved_at = ""
+            else:
+                session_saved_at = ""
+            # Group native CSVs by their t0: channels captured at the same
+            # instant overlay as one frame, while separate triggers (e.g. two
+            # CH1 files 352 us apart) become separate dropdown entries.
+            frames: dict[str, list[dict[str, Any]]] = {}
             for csv_path in sorted(session_dir.glob("*.csv")):
                 rel = f"{session_dir.name}/{csv_path.name}"
                 if rel in known:
@@ -1403,22 +1423,8 @@ class ScopeService:
                 if not match:
                     continue
                 tinc = re.search(r"tInc\s*=\s*([-+0-9.eE]+)", header, re.IGNORECASE)
-                # The scope's RTC is often unset (files carry a 2013 mtime), so
-                # the filesystem timestamp would push a brand-new capture to the
-                # bottom of the dropdown. Trust the session_YYYYMMDD_HHMMSS
-                # directory name written when the files were copied off the
-                # device; fall back to mtime only for non-standard names.
-                stamp = re.fullmatch(r"session_(\d{8})_(\d{6})", session_dir.name)
-                if stamp:
-                    try:
-                        saved_at = time.strftime(
-                            "%Y-%m-%dT%H:%M:%S",
-                            time.strptime("".join(stamp.groups()), "%Y%m%d%H%M%S"),
-                        )
-                    except ValueError:
-                        saved_at = ""
-                else:
-                    saved_at = ""
+                t0 = re.search(r"t0\s*=\s*([-+0-9.eE]+)", header, re.IGNORECASE)
+                saved_at = session_saved_at
                 if not saved_at:
                     try:
                         saved_at = time.strftime(
@@ -1426,7 +1432,7 @@ class ScopeService:
                         )
                     except OSError:
                         saved_at = ""
-                entries.append({
+                frames.setdefault(t0.group(1) if t0 else "", []).append({
                     "id": rel,
                     "file": rel,
                     "channel": f"CHANnel{match.group(1)}",
@@ -1435,10 +1441,14 @@ class ScopeService:
                     "points": points,
                     "saved_at": saved_at,
                     "xincrement": float(tinc.group(1)) if tinc else 0,
-                    "group": session_dir.name,
                     "session": session_dir.name,
                     "source": "device_csv",
                 })
+            for key, items in frames.items():
+                tag = items[0]["file"].rsplit("/", 1)[-1].rsplit(".", 1)[0]
+                group = f"{session_dir.name}/{tag}"
+                for item in items:
+                    entries.append({**item, "group": group})
         return {"ok": True, "count": len(entries), "snapshots": entries}
 
     def load_snapshot(self, name: str) -> dict[str, Any]:
@@ -1832,7 +1842,13 @@ function fmtTime(s){
 const COLORS=['#58a6ff','#f0883e','#3fb950','#d2a8ff','#79c0ff','#ff7b72'];
 // 示波器通道标准色：CH1 黄 / CH2 蓝 / CH3 紫 / CH4 青 / MATH 白
 const CHCOLOR={'CHANnel1':'#ffd700','CHANnel2':'#58a6ff','CHANnel3':'#d2a8ff','CHANnel4':'#39d0d8','MATH1':'#e6edf3'};
-function colorOf(ch,si){return CHCOLOR[ch]||COLORS[si%COLORS.length];}
+// When several files of the same channel are overlaid (e.g. two CH1 captures
+// from one device session), give each series its own colour so they do not
+// collapse into a single trace.
+function colorOf(ch,si){
+ const dup=((WAVE&&WAVE.multi&&WAVE.series)||[]).filter(s=>s.channel===ch).length>1;
+ return (!dup&&CHCOLOR[ch])||COLORS[si%COLORS.length];
+}
 const CH_MAP=[['ch1','CHANnel1'],['ch2','CHANnel2'],['ch3','CHANnel3'],['ch4','CHANnel4'],['chm1','MATH1']];
 function checkedChannels(){return CH_MAP.filter(p=>document.getElementById(p[0]).checked).map(p=>p[1]);}
 function selectedChannels(){const ch=checkedChannels();return ch.length?ch:['CHANnel1'];}
@@ -2054,7 +2070,10 @@ function sessionLabel(items){
  const m=(items[0].group||'').match(/^(session_[^/]+)\\/frame_(\\d+)$/);
  if(m)return m[1]+' 帧'+parseInt(m[2])+' · '+items.length+' 通道 ('+chans+')';
  const sess=(items.find(s=>s.session)||{}).session||'';
- if(/^session_\\d{8}_\\d{6}$/.test(sess))return sess+' · '+items.length+' 通道 ('+chans+')';
+ if(/^session_\\d{8}_\\d{6}$/.test(sess)){
+  const sub=(items[0].group||'').match(/^session_[^/]+\\/(.+)$/);
+  return sess+(sub?'/'+sub[1]:'')+' · '+items.length+' 通道 ('+chans+')';
+ }
  const stamp=(items[0].saved_at||items[0].file||'').replace('T',' ').replace(/[+-]\\d{4}$/,'');
  return stamp+' · '+items.length+' 通道 ('+chans+')';
 }
@@ -2141,6 +2160,24 @@ async function refreshSnaps(loadLatest){
    recSession:((items.find(s=>s.session)||{}).session)||
     (k.indexOf('session_')===0&&k.indexOf('/frame_')>0?k.slice(0,k.indexOf('/frame_')):''),
   })).sort((a,b)=>b.ts.localeCompare(a.ts));
+  // A device session can hold several independent captures (different t0).
+  // Keep one dropdown entry per file AND add an all-files overlay option.
+  const byDevice=new Map();
+  SESSIONS.forEach(s=>{
+   const items=s.files.map(f=>SNAPS.find(x=>x.file===f)).filter(Boolean);
+   if(!items.some(x=>x.source==='device_csv'))return;
+   const sess=items[0].session||'';
+   if(!sess)return;
+   if(!byDevice.has(sess))byDevice.set(sess,[]);
+   byDevice.get(sess).push(s);
+  });
+  for(const [sess,list] of byDevice){
+   if(list.length<2)continue;
+   const all=[...new Set(list.flatMap(s=>s.files))];
+   SESSIONS.push({key:sess,files:all,label:sess+' · 全部 '+all.length+' 个文件',
+                  ts:list[0].ts,recSession:sess,order:-1});
+  }
+  SESSIONS.sort((a,b)=>b.ts.localeCompare(a.ts)||(a.order||0)-(b.order||0));
   sel.innerHTML='';
   if(!SESSIONS.length){
    const o=document.createElement('option');o.value='';o.textContent='— 暂无会话，请先快照 —';sel.appendChild(o);return;
