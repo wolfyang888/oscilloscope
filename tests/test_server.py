@@ -830,6 +830,9 @@ def test_list_snapshots_discovers_device_saved_csv(tmp_path):
     assert entry["points"] == 2
     assert entry["xincrement"] == pytest.approx(6.4e-9)
     assert entry["group"] == "session_20261222_150000"
+    # The scope RTC is unset (mtime 2013), so ordering must follow the
+    # session_YYYYMMDD_HHMMSS directory name, not the file mtime.
+    assert entry["saved_at"].startswith("2026-12-22T15:00:00")
 
     loaded = service.load_snapshot(quote(entry["file"], safe=""))
     assert loaded["points"] == 2

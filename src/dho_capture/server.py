@@ -1403,12 +1403,29 @@ class ScopeService:
                 if not match:
                     continue
                 tinc = re.search(r"tInc\s*=\s*([-+0-9.eE]+)", header, re.IGNORECASE)
-                try:
-                    saved_at = time.strftime(
-                        "%Y-%m-%dT%H:%M:%S", time.localtime(csv_path.stat().st_mtime)
-                    )
-                except OSError:
+                # The scope's RTC is often unset (files carry a 2013 mtime), so
+                # the filesystem timestamp would push a brand-new capture to the
+                # bottom of the dropdown. Trust the session_YYYYMMDD_HHMMSS
+                # directory name written when the files were copied off the
+                # device; fall back to mtime only for non-standard names.
+                stamp = re.fullmatch(r"session_(\d{8})_(\d{6})", session_dir.name)
+                if stamp:
+                    try:
+                        saved_at = time.strftime(
+                            "%Y-%m-%dT%H:%M:%S",
+                            time.strptime("".join(stamp.groups()), "%Y%m%d%H%M%S"),
+                        )
+                    except ValueError:
+                        saved_at = ""
+                else:
                     saved_at = ""
+                if not saved_at:
+                    try:
+                        saved_at = time.strftime(
+                            "%Y-%m-%dT%H:%M:%S", time.localtime(csv_path.stat().st_mtime)
+                        )
+                    except OSError:
+                        saved_at = ""
                 entries.append({
                     "id": rel,
                     "file": rel,
@@ -2036,8 +2053,18 @@ function sessionLabel(items){
  // panel, so use it verbatim to make the two lists easy to match by eye.
  const m=(items[0].group||'').match(/^(session_[^/]+)\\/frame_(\\d+)$/);
  if(m)return m[1]+' 帧'+parseInt(m[2])+' · '+items.length+' 通道 ('+chans+')';
+ const sess=(items.find(s=>s.session)||{}).session||'';
+ if(/^session_\\d{8}_\\d{6}$/.test(sess))return sess+' · '+items.length+' 通道 ('+chans+')';
  const stamp=(items[0].saved_at||items[0].file||'').replace('T',' ').replace(/[+-]\\d{4}$/,'');
  return stamp+' · '+items.length+' 通道 ('+chans+')';
+}
+// Sort key: the session directory name is the capture time written by the
+// operator/copy workflow, whereas saved_at can come from an unset scope RTC.
+function sessionTs(items){
+ const sess=(items.find(s=>s.session)||{}).session||'';
+ const m=sess.match(/^session_(\\d{4})(\\d{2})(\\d{2})_(\\d{2})(\\d{2})(\\d{2})$/);
+ if(m)return m[1]+'-'+m[2]+'-'+m[3]+'T'+m[4]+':'+m[5]+':'+m[6];
+ return items.reduce((mx,s)=>s.saved_at>mx?s.saved_at:mx,'')||'';
 }
 // Load one or more saved snapshots and overlay them as separate coloured series.
 async function loadWaveFiles(files){
@@ -2108,7 +2135,7 @@ async function refreshSnaps(loadLatest){
    const k=snapKey(s);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(s);});
   SESSIONS=[...groups.entries()].map(([k,items])=>({
    key:k,files:items.map(s=>s.file),label:sessionLabel(items),
-   ts:items.reduce((mx,s)=>s.saved_at>mx?s.saved_at:mx,'')||k,
+   ts:sessionTs(items),
    // Recorded frames are grouped as "session_xxx/frame_N". Keep the session
    // name so the single replay button can match the matching recording.
    recSession:((items.find(s=>s.session)||{}).session)||
