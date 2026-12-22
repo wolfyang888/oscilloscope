@@ -1551,7 +1551,7 @@ CONSOLE_HTML = """<!doctype html>
  pre{font-size:11px;background:#0d1117;padding:8px;border-radius:5px;overflow:auto;max-height:150px;margin:8px 0 0;color:#7ee787}
  .tabs{display:flex;gap:6px;margin-bottom:10px}
  .tabs button{margin:0}
- canvas{width:100%;height:380px;background:#0d1117;border:1px solid #30363d;border-radius:6px;display:block;touch-action:none}
+ canvas{width:100%;height:auto;background:#0d1117;border:1px solid #30363d;border-radius:6px;display:block;touch-action:none}
  .readout{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#7ee787;background:#0d1117;padding:7px 9px;border-radius:5px;margin-top:8px}
  .hint{font-size:11px;color:#8b949e;margin-top:6px}
  .chbox{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:12px}
@@ -1815,8 +1815,10 @@ CONSOLE_HTML = """<!doctype html>
 const out=(id,v)=>document.getElementById(id).textContent=typeof v==='string'?v:JSON.stringify(v,null,1);
 async function j(url,opt){const r=await fetch(url,opt);return r.json();}
 const post=(url,body)=>j(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})});
-let currentTab='shot',WAVE=null,cursor=0,view={a:0,b:0},drag=null;
+let currentTab='shot',WAVE=null,cursor=0,view={a:0,b:0},drag=null,annDrag=null;
 let DECODE_ANNOT=[],DECODE_SEL=-1;  // v3.3: waveform annotation track
+const WAVE_BASE_H=380,ANN_MIN_H=38,ANN_MAX_H=260;
+let ANN_H=84;  // 解码标注轨道高度，可拖动轨道上沿向下拉长
 // 解码标注按「段类型」分色：帧边界(SOF/EOF)=青、载荷=绿、校验=紫、帧结果=黄、错误=红。
 // 取色规则见 drawDecodeAnnotations：danger 优先红，否则按 kind 段色，不再让 info 盖掉段色。
 const ANN_COLOR={info:'#3fb950',warning:'#d29922',danger:'#f85149',address:'#58a6ff',data:'#3fb950',error:'#f85149',crc:'#d2a8ff',start:'#39d0d8',stop:'#39d0d8',frame:'#d29922'};
@@ -1830,7 +1832,13 @@ function switchTab(t){
  if(t==='wave'){fitCanvas();drawWave();refreshSnaps();}
 }
 function refresh(){document.getElementById('preview').src='/api/v1/capture/preview?t='+Date.now();}
-function fitCanvas(){canvas.width=canvas.clientWidth||900;canvas.height=380;}
+function fitCanvas(){
+ canvas.width=canvas.clientWidth||900;
+ // Keep the waveform plot height constant; extra annotation height extends
+ // the canvas downward so labels have room to breathe.
+ canvas.height=WAVE_BASE_H+Math.max(0,ANN_H-ANN_MIN_H);
+ canvas.style.height=canvas.height+'px';
+}
 function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
 function fmtTime(s){
  const a=Math.abs(s);
@@ -1928,16 +1936,20 @@ function drawWave(){
 // by measured width so they never overlap; a selected frame is always shown.
 function drawDecodeAnnotations(w,h,t,a,b,span){
  if(!DECODE_ANNOT.length||!t.length)return;
- const trackH=38,top=h-trackH;
- ctx.fillStyle='rgba(13,17,23,.88)';ctx.fillRect(0,top,w,trackH);
- ctx.fillStyle='#8b949e';ctx.font='10px ui-monospace,monospace';ctx.fillText('解码标注',6,top+10);
+ const trackH=ANN_H,top=h-trackH;
+ ctx.fillStyle='rgba(13,17,23,.92)';ctx.fillRect(0,top,w,trackH);
+ // 顶部拖拽把手：按住向下拉即可加高标注轨道
+ ctx.fillStyle=annDrag?'#58a6ff':'#30363d';ctx.fillRect(0,top,w,3);
+ ctx.fillStyle='#8b949e';ctx.font='11px ui-monospace,monospace';
+ ctx.fillText('解码标注（拖动上沿可加高）',6,top+14);
  const t0=t[a],t1=t[b],tr=Math.max(t1-t0,1e-12);
- const y=top+25;
+ const y=top+30;
+ const laneH=15,lanes=clamp(Math.floor((trackH-38)/laneH),2,8);
  // 关键标签（载荷 data / 校验 crc / 错误 error）必须显示；帧摘要、SOF/EOF 空间不足才抽稀。
- // 段色块始终画在同一条中线；文字在轨道内用上下两个子档错位，密集多字节也不互相盖。
+ // 段色块画在同一条基线；文字在轨道内用多条子档错位，密集多字节也不互相盖。
  const KEY=new Set(['data','crc','error']);
- const textEnd={0:-Infinity,1:-Infinity};
- ctx.font='9px ui-monospace,monospace';
+ const textEnd=Array.from({length:lanes},()=>-Infinity);
+ ctx.font='10px ui-monospace,monospace';
  const vis=[];
  DECODE_ANNOT.forEach((an,idx)=>{
   const st=Number(an.start_s),en=Number(an.end_s);
@@ -1950,8 +1962,8 @@ function drawDecodeAnnotations(w,h,t,a,b,span){
   const label=String(an.label||'');
   const sel=idx===DECODE_SEL;
   // 色块 + 选中框：所有段都画，与是否显示文字无关。
-  ctx.fillStyle=color;ctx.fillRect(bx,y-10,bw,3);
-  if(sel){ctx.strokeStyle='#e6edf3';ctx.lineWidth=1;ctx.strokeRect(bx-1,y-11,bw+2,20);}
+  ctx.fillStyle=color;ctx.fillRect(bx,y-9,bw,4);
+  if(sel){ctx.strokeStyle='#e6edf3';ctx.lineWidth=1;ctx.strokeRect(bx-1,y-12,bw+2,10+lanes*laneH);}
   vis.push({label,color,bx,bw,sel,key:KEY.has(kind)||sel});
  });
  const place=(it)=>{
@@ -1959,32 +1971,56 @@ function drawDecodeAnnotations(w,h,t,a,b,span){
   const tw=ctx.measureText(it.label).width;
   const lx=clamp(it.bx+it.bw/2-tw/2,0,Math.max(0,w-tw));
   let lane=-1;
-  for(const L of [0,1]){if(lx>=textEnd[L]+3){lane=L;break;}}
-  // 关键标签两条子档都被占时强制放置（挑占用更早的那条），确保载荷/校验不被吞掉。
-  if(lane<0&&it.key)lane=textEnd[0]<=textEnd[1]?0:1;
+  for(let L=0;L<lanes;L++){if(lx>=textEnd[L]+3){lane=L;break;}}
+  // 关键标签所有子档都被占时强制放置（挑占用最早的那条），确保载荷/校验不被吞掉。
+  if(lane<0&&it.key)lane=textEnd.indexOf(Math.min(...textEnd));
   if(lane<0)return;
   ctx.fillStyle=it.sel?'#e6edf3':it.color;
-  ctx.fillText(it.label,lx,y+(lane===0?1:-9));
+  ctx.fillText(it.label,lx,y+lane*laneH+4);
   textEnd[lane]=Math.max(textEnd[lane],lx+tw);
  };
  vis.filter(it=>it.key).forEach(place);   // 载荷/校验/错误优先
  vis.filter(it=>!it.key).forEach(place);  // 帧摘要/SOF/EOF 让位
 }
+function fmtRate(s){
+ if(!s||s<=0)return '';
+ if(s>=1e6)return (s/1e6).toFixed(2)+' MSa/s';
+ if(s>=1e3)return (s/1e3).toFixed(2)+' kSa/s';
+ return s.toFixed(2)+' Sa/s';
+}
 function updateReadout(){
  if(!WAVE)return;
  const i=clamp(cursor,0,WAVE.points-1);
- const head='索引 '+i+'/'+WAVE.points+'    时间 '+fmtTime(WAVE.times[i])+'    间隔 '+fmtTime(WAVE.preamble.xincrement)+'　';
+ const dt=Number(WAVE.preamble&&WAVE.preamble.xincrement)||
+          (WAVE.times&&WAVE.times.length>1?WAVE.times[1]-WAVE.times[0]:0);
+ const rate=dt>0?'采样率 '+fmtRate(1/dt)+'　':'';
+ const head=rate+'索引 '+i+'/'+WAVE.points+'    时间 '+fmtTime(WAVE.times[i])+'    间隔 '+fmtTime(dt)+'　';
  // 每个通道的数值按示波器标准色显示，与曲线/图例一致
  const vals=seriesList().map((s,si)=>'<span style="color:'+colorOf(s.channel,si)+'">'+s.channel.replace('CHANnel','CH')+'='+s.voltages[i].toFixed(5)+'V</span>').join('　');
  document.getElementById('wvReadout').innerHTML=head+vals;
 }
 function drawBoth(){drawWave();updateReadout();}
 function idxAt(e){const r=canvas.getBoundingClientRect();return clamp(Math.round(view.a+(e.clientX-r.left)/r.width*(view.b-view.a)),0,WAVE.points-1);}
-canvas.addEventListener('mousedown',e=>{if(!WAVE)return;drag={x:e.clientX,a:view.a,b:view.b};canvas.focus();});
-canvas.addEventListener('mouseup',()=>drag=null);
-canvas.addEventListener('mouseleave',()=>drag=null);
+function onAnnHandle(e){
+ if(!DECODE_ANNOT.length||!WAVE)return false;
+ const r=canvas.getBoundingClientRect();
+ const y=(e.clientY-r.top)*(canvas.height/(r.height||canvas.height));
+ return Math.abs(y-(canvas.height-ANN_H))<=8;
+}
+canvas.addEventListener('mousedown',e=>{
+ if(!WAVE)return;
+ if(onAnnHandle(e)){annDrag={y:e.clientY,h:ANN_H};canvas.style.cursor='ns-resize';canvas.focus();return;}
+ drag={x:e.clientX,a:view.a,b:view.b};canvas.focus();
+});
+canvas.addEventListener('mouseup',()=>{drag=null;annDrag=null;canvas.style.cursor='';});
+canvas.addEventListener('mouseleave',()=>{drag=null;annDrag=null;canvas.style.cursor='';});
 canvas.addEventListener('mousemove',e=>{
  if(!WAVE)return;
+ if(annDrag){
+  ANN_H=clamp(annDrag.h+(e.clientY-annDrag.y),ANN_MIN_H,ANN_MAX_H);
+  fitCanvas();drawWave();return;
+ }
+ canvas.style.cursor=onAnnHandle(e)?'ns-resize':'';
  if(drag){const span=drag.b-drag.a,shift=Math.round((e.clientX-drag.x)/(canvas.clientWidth||900)*span);
   const a=clamp(drag.a-shift,0,WAVE.points-1),b=clamp(drag.b-shift,1,WAVE.points-1);
   view={a:Math.min(a,b-1),b:Math.max(b,a+1)};}

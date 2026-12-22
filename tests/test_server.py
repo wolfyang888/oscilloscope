@@ -855,6 +855,31 @@ def test_list_snapshots_discovers_device_saved_csv(tmp_path):
     }
 
 
+def test_future_device_sessions_split_by_t0_not_merged(tmp_path):
+    """New device sessions keep one dropdown entry per capture (by t0)."""
+    service = _service(tmp_path)
+    session = tmp_path / "session_20270115_093000"
+    session.mkdir()
+    for name, ch, t0 in [
+        ("cap0.csv", "CH1", "-1.000000e-03"),
+        ("cap0_ch2.csv", "CH2", "-1.000000e-03"),
+        ("cap1.csv", "CH1", "-5.000000e-04"),
+    ]:
+        (session / name).write_text(
+            f"{ch}V,t0 ={t0}, tInc = 8.000000e-09,\n+1.000000e+00,,\n",
+            encoding="utf-8",
+        )
+    device = [e for e in service.list_snapshots()["snapshots"] if e.get("source") == "device_csv"]
+    groups = {e["group"] for e in device}
+    assert groups == {
+        "session_20270115_093000/cap0",
+        "session_20270115_093000/cap1",
+    }
+    same = [e for e in device if e["group"].endswith("/cap0")]
+    assert {e["channel"] for e in same} == {"CHANnel1", "CHANnel2"}
+    assert all(e["saved_at"].startswith("2027-01-15T09:30:00") for e in device)
+
+
 def test_load_snapshot_rejects_paths_outside_captures(tmp_path):
     service = _service(tmp_path)
     with pytest.raises(DhoCaptureError):
