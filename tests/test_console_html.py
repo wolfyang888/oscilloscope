@@ -279,26 +279,29 @@ def test_decode_annotations_draw_value_text():
     assert "const label=String(an.label||'')" in js
     assert "const KEY=new Set(['data','crc','error'])" in js
     # 用 measureText 测宽，关键标签优先、非关键标签让位
-    assert "ctx.measureText(it.label).width" in js
+    assert "annCtx.measureText(it.label).width" in js
     assert "vis.filter(it=>it.key).forEach(place)" in js
     assert "vis.filter(it=>!it.key).forEach(place)" in js
     # 关键标签所有子档都被占时强制放置，确保载荷/校验不被吞掉
     assert "if(lane<0&&it.key)lane=" in js
-    assert "ctx.fillText(it.label,lx,y+lane*laneH+4)" in js
+    assert "annCtx.fillText(it.label,lx,y+lane*laneH+4)" in js
 
 
 def test_decode_annotations_segment_colors_and_single_lane():
-    """色块合并到一条轨道；保留分色，并支持拖动加高轨道、多条文字子档。"""
+    """解码标注独占下方画布，不与波形重叠；保留分色并支持拖动加高。"""
     js = CONSOLE_HTML
+    assert 'id="annCanvas"' in CONSOLE_HTML
+    assert "const annCanvas=document.getElementById('annCanvas')" in js
     # 不再有 per-kind lane 映射，所有段色块共用一条中线
     assert "ANN_LANE" not in js
     track = js.split("function drawDecodeAnnotations", 1)[1].split("function fmtRate", 1)[0]
-    assert "const trackH=ANN_H,top=h-trackH;" in track
-    assert "const y=top+30;" in track
-    assert "const laneH=15,lanes=clamp(Math.floor((trackH-38)/laneH),2,8);" in track
+    assert "const w=annCanvas.width,h=annCanvas.height;" in track
+    assert "const y=30;" in track
+    assert "const laneH=15,lanes=clamp(Math.floor((h-38)/laneH),2,8);" in track
     # 色块统一画在 y-9 一条中线（不再有按 kind 的 lane 偏移）
-    assert "ctx.fillRect(bx,y-9,bw,4)" in track
+    assert "annCtx.fillRect(bx,y-9,bw,4)" in track
     assert "onAnnHandle(e)" in js and "annDrag" in js
+    assert "drawBoth(){drawWave();updateReadout();drawDecodeAnnotations();}" in js
     # 文字只在轨道内多条子档错位，不是原来的 5 个固定 lane
     assert "ANN_LANE[kind]" not in track
     # 四类段色仍在：帧边界青(SOF/EOF 同色)、载荷绿、校验紫、帧结果黄、错误红

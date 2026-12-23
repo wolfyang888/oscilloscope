@@ -1552,6 +1552,7 @@ CONSOLE_HTML = """<!doctype html>
  .tabs{display:flex;gap:6px;margin-bottom:10px}
  .tabs button{margin:0}
  canvas{width:100%;height:auto;background:#0d1117;border:1px solid #30363d;border-radius:6px;display:block;touch-action:none}
+ #annCanvas{margin-top:6px}
  .readout{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#7ee787;background:#0d1117;padding:7px 9px;border-radius:5px;margin-top:8px}
  .hint{font-size:11px;color:#8b949e;margin-top:6px}
  .chbox{display:flex;gap:12px;align-items:center;flex-wrap:wrap;font-size:12px}
@@ -1640,6 +1641,7 @@ CONSOLE_HTML = """<!doctype html>
      <button onclick="resumeRun()">恢复采集 RUN</button>
     </div>
     <canvas id="waveCanvas" tabindex="0"></canvas>
+    <canvas id="annCanvas" tabindex="0"></canvas>
     <div class="readout" id="wvReadout">未加载波形。点击「读取当前波形」或「外部停止并快照」。</div>
     <div class="hint">时间以触发点为零点，负值表示触发前的采样 · 鼠标拖动平移 · 滚轮缩放 · 方向键移动光标 · Shift+方向键单步 · +/- 缩放 · Home/End 跳到两端</div>
     <div class="row">
@@ -1823,21 +1825,23 @@ let ANN_H=84;  // 解码标注轨道高度，可拖动轨道上沿向下拉长
 // 取色规则见 drawDecodeAnnotations：danger 优先红，否则按 kind 段色，不再让 info 盖掉段色。
 const ANN_COLOR={info:'#3fb950',warning:'#d29922',danger:'#f85149',address:'#58a6ff',data:'#3fb950',error:'#f85149',crc:'#d2a8ff',start:'#39d0d8',stop:'#39d0d8',frame:'#d29922'};
 const canvas=document.getElementById('waveCanvas'),ctx=canvas.getContext('2d');
+const annCanvas=document.getElementById('annCanvas'),annCtx=annCanvas.getContext('2d');
 function switchTab(t){
  currentTab=t;
  document.getElementById('shotPane').style.display=t==='shot'?'':'none';
  document.getElementById('wavePane').style.display=t==='wave'?'':'none';
  document.getElementById('tabShot').className=t==='shot'?'sel':'';
  document.getElementById('tabWave').className=t==='wave'?'sel':'';
- if(t==='wave'){fitCanvas();drawWave();refreshSnaps();}
+ if(t==='wave'){fitCanvas();drawBoth();refreshSnaps();}
 }
 function refresh(){document.getElementById('preview').src='/api/v1/capture/preview?t='+Date.now();}
 function fitCanvas(){
- canvas.width=canvas.clientWidth||900;
- // Keep the waveform plot height constant; extra annotation height extends
- // the canvas downward so labels have room to breathe.
- canvas.height=WAVE_BASE_H+Math.max(0,ANN_H-ANN_MIN_H);
- canvas.style.height=canvas.height+'px';
+ const width=canvas.clientWidth||900;
+ // The waveform and the annotation track live in separate stacked canvases,
+ // so annotations can never cover the waveform.
+ canvas.width=width;canvas.height=WAVE_BASE_H;canvas.style.height=WAVE_BASE_H+'px';
+ annCanvas.width=annCanvas.clientWidth||width;
+ annCanvas.height=ANN_H;annCanvas.style.height=ANN_H+'px';
 }
 function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
 function fmtTime(s){
@@ -1878,7 +1882,7 @@ function setWave(data){
   normalized={...data,points:first.points,times:first.times,voltages:first.voltages,preamble:first.preamble};
  }
  WAVE=normalized;cursor=Math.floor(normalized.points/2);view={a:0,b:normalized.points-1};
- fitCanvas();drawWave();updateReadout();
+ fitCanvas();drawBoth();
 }
 // Exact min/max of each visible channel over the current view window,
 // refreshed on every zoom/pan so the readout follows the waveform dynamically.
@@ -1940,28 +1944,28 @@ function drawWave(){
  ctx.fillText(hi.toFixed(3)+' V',6,14);ctx.fillText(lo.toFixed(3)+' V',6,h-26);
  ctx.font='12px sans-serif';
  series.forEach((s,si)=>{ctx.fillStyle=colorOf(s.channel,si);ctx.fillText(s.channel.replace('CHANnel','CH'),w-90,16+si*15);});
- drawDecodeAnnotations(w,h,t,a,b,span);
 }
-// v3.3: draw the protocol annotation track below the waveform. All segments
-// share one single row (no per-kind lanes): each is a coloured interval on the
-// same timeline, keeping the distinct segment colours. Dense labels are thinned
-// by measured width so they never overlap; a selected frame is always shown.
-function drawDecodeAnnotations(w,h,t,a,b,span){
- if(!DECODE_ANNOT.length||!t.length)return;
- const trackH=ANN_H,top=h-trackH;
- ctx.fillStyle='rgba(13,17,23,.92)';ctx.fillRect(0,top,w,trackH);
+// v3.3: draw the protocol annotation track in its own canvas below the
+// waveform (never overlapping it). All segments share one coloured baseline;
+// dense labels are placed across multiple sub-lanes by measured width.
+function drawDecodeAnnotations(){
+ const w=annCanvas.width,h=annCanvas.height;
+ annCtx.fillStyle='#0d1117';annCtx.fillRect(0,0,w,h);
  // 顶部拖拽把手：按住向下拉即可加高标注轨道
- ctx.fillStyle=annDrag?'#58a6ff':'#30363d';ctx.fillRect(0,top,w,3);
- ctx.fillStyle='#8b949e';ctx.font='11px ui-monospace,monospace';
- ctx.fillText('解码标注（拖动上沿可加高）',6,top+14);
+ annCtx.fillStyle=annDrag?'#58a6ff':'#30363d';annCtx.fillRect(0,0,w,3);
+ annCtx.fillStyle='#8b949e';annCtx.font='11px ui-monospace,monospace';
+ annCtx.fillText('解码标注（拖动上沿可加高）',6,14);
+ const t=WAVE&&WAVE.times;
+ if(!DECODE_ANNOT.length||!t||!t.length)return;
+ const a=clamp(Math.floor(view.a),0,WAVE.points-1),b=clamp(Math.ceil(view.b),a+1,WAVE.points-1);
  const t0=t[a],t1=t[b],tr=Math.max(t1-t0,1e-12);
- const y=top+30;
- const laneH=15,lanes=clamp(Math.floor((trackH-38)/laneH),2,8);
+ const y=30;
+ const laneH=15,lanes=clamp(Math.floor((h-38)/laneH),2,8);
  // 关键标签（载荷 data / 校验 crc / 错误 error）必须显示；帧摘要、SOF/EOF 空间不足才抽稀。
  // 段色块画在同一条基线；文字在轨道内用多条子档错位，密集多字节也不互相盖。
  const KEY=new Set(['data','crc','error']);
  const textEnd=Array.from({length:lanes},()=>-Infinity);
- ctx.font='10px ui-monospace,monospace';
+ annCtx.font='10px ui-monospace,monospace';
  const vis=[];
  DECODE_ANNOT.forEach((an,idx)=>{
   const st=Number(an.start_s),en=Number(an.end_s);
@@ -1974,21 +1978,21 @@ function drawDecodeAnnotations(w,h,t,a,b,span){
   const label=String(an.label||'');
   const sel=idx===DECODE_SEL;
   // 色块 + 选中框：所有段都画，与是否显示文字无关。
-  ctx.fillStyle=color;ctx.fillRect(bx,y-9,bw,4);
-  if(sel){ctx.strokeStyle='#e6edf3';ctx.lineWidth=1;ctx.strokeRect(bx-1,y-12,bw+2,10+lanes*laneH);}
+  annCtx.fillStyle=color;annCtx.fillRect(bx,y-9,bw,4);
+  if(sel){annCtx.strokeStyle='#e6edf3';annCtx.lineWidth=1;annCtx.strokeRect(bx-1,y-12,bw+2,10+lanes*laneH);}
   vis.push({label,color,bx,bw,sel,key:KEY.has(kind)||sel});
  });
  const place=(it)=>{
   if(!it.label)return;
-  const tw=ctx.measureText(it.label).width;
+  const tw=annCtx.measureText(it.label).width;
   const lx=clamp(it.bx+it.bw/2-tw/2,0,Math.max(0,w-tw));
   let lane=-1;
   for(let L=0;L<lanes;L++){if(lx>=textEnd[L]+3){lane=L;break;}}
   // 关键标签所有子档都被占时强制放置（挑占用最早的那条），确保载荷/校验不被吞掉。
   if(lane<0&&it.key)lane=textEnd.indexOf(Math.min(...textEnd));
   if(lane<0)return;
-  ctx.fillStyle=it.sel?'#e6edf3':it.color;
-  ctx.fillText(it.label,lx,y+lane*laneH+4);
+  annCtx.fillStyle=it.sel?'#e6edf3':it.color;
+  annCtx.fillText(it.label,lx,y+lane*laneH+4);
   textEnd[lane]=Math.max(textEnd[lane],lx+tw);
  };
  vis.filter(it=>it.key).forEach(place);   // 载荷/校验/错误优先
@@ -2006,35 +2010,41 @@ function updateReadout(){
  const dt=Number(WAVE.preamble&&WAVE.preamble.xincrement)||
           (WAVE.times&&WAVE.times.length>1?WAVE.times[1]-WAVE.times[0]:0);
  const rate=dt>0?'采样率 '+fmtRate(1/dt)+'　':'';
- const stats=WAVE_STATS.map(x=>'<span style="color:'+x.color+'">'+x.channel.replace('CHANnel','CH')+
+ const seen=new Set();
+ const stats=WAVE_STATS.filter(x=>{
+  const k=x.channel+':'+x.max.toFixed(3)+':'+x.min.toFixed(3);
+  if(seen.has(k))return false;seen.add(k);return true;
+ }).map(x=>'<span style="color:'+x.color+'">'+x.channel.replace('CHANnel','CH')+
   ' 最大 '+x.max.toFixed(3)+' V 最小 '+x.min.toFixed(3)+' V</span>').join('　');
  const head=rate+(stats?stats+'　':'')+'索引 '+i+'/'+WAVE.points+'    时间 '+fmtTime(WAVE.times[i])+'    间隔 '+fmtTime(dt)+'　';
  // 每个通道的数值按示波器标准色显示，与曲线/图例一致
  const vals=seriesList().map((s,si)=>'<span style="color:'+colorOf(s.channel,si)+'">'+s.channel.replace('CHANnel','CH')+'='+s.voltages[i].toFixed(5)+'V</span>').join('　');
  document.getElementById('wvReadout').innerHTML=head+vals;
 }
-function drawBoth(){drawWave();updateReadout();}
+function drawBoth(){drawWave();updateReadout();drawDecodeAnnotations();}
 function idxAt(e){const r=canvas.getBoundingClientRect();return clamp(Math.round(view.a+(e.clientX-r.left)/r.width*(view.b-view.a)),0,WAVE.points-1);}
 function onAnnHandle(e){
- if(!DECODE_ANNOT.length||!WAVE)return false;
- const r=canvas.getBoundingClientRect();
- const y=(e.clientY-r.top)*(canvas.height/(r.height||canvas.height));
- return Math.abs(y-(canvas.height-ANN_H))<=8;
+ const r=annCanvas.getBoundingClientRect();
+ const y=(e.clientY-r.top)*(annCanvas.height/(r.height||annCanvas.height));
+ return y<=8;
 }
-canvas.addEventListener('mousedown',e=>{
- if(!WAVE)return;
- if(onAnnHandle(e)){annDrag={y:e.clientY,h:ANN_H};canvas.style.cursor='ns-resize';canvas.focus();return;}
- drag={x:e.clientX,a:view.a,b:view.b};canvas.focus();
+annCanvas.addEventListener('mousedown',e=>{
+ if(onAnnHandle(e)){annDrag={y:e.clientY,h:ANN_H};annCanvas.style.cursor='ns-resize';return;}
 });
-canvas.addEventListener('mouseup',()=>{drag=null;annDrag=null;canvas.style.cursor='';});
-canvas.addEventListener('mouseleave',()=>{drag=null;annDrag=null;canvas.style.cursor='';});
-canvas.addEventListener('mousemove',e=>{
- if(!WAVE)return;
+annCanvas.addEventListener('mouseup',()=>{annDrag=null;annCanvas.style.cursor='';});
+annCanvas.addEventListener('mouseleave',()=>{annDrag=null;annCanvas.style.cursor='';});
+annCanvas.addEventListener('mousemove',e=>{
  if(annDrag){
   ANN_H=clamp(annDrag.h+(e.clientY-annDrag.y),ANN_MIN_H,ANN_MAX_H);
-  fitCanvas();drawWave();return;
+  fitCanvas();drawBoth();return;
  }
- canvas.style.cursor=onAnnHandle(e)?'ns-resize':'';
+ annCanvas.style.cursor=onAnnHandle(e)?'ns-resize':'';
+});
+canvas.addEventListener('mousedown',e=>{if(!WAVE)return;drag={x:e.clientX,a:view.a,b:view.b};canvas.focus();});
+canvas.addEventListener('mouseup',()=>drag=null);
+canvas.addEventListener('mouseleave',()=>drag=null);
+canvas.addEventListener('mousemove',e=>{
+ if(!WAVE)return;
  if(drag){const span=drag.b-drag.a,shift=Math.round((e.clientX-drag.x)/(canvas.clientWidth||900)*span);
   const a=clamp(drag.a-shift,0,WAVE.points-1),b=clamp(drag.b-shift,1,WAVE.points-1);
   view={a:Math.min(a,b-1),b:Math.max(b,a+1)};}
@@ -2756,7 +2766,7 @@ function renderDecodeFrames(d){
  const rows=(d.frames||[]).slice(0,300).map((f,i)=>
   '<tr class="'+(f.status!=='ok'?'err':'')+'" data-i="'+i+'" onclick="decodeSeek('+i+')"><td>'+f.index+'</td><td>'+f.kind+'</td><td>'+Number(f.start_s).toExponential(2)+'</td><td>'+(typeof f.value==='object'?JSON.stringify(f.value):f.value)+'</td><td>'+f.status+'</td></tr>').join('');
  document.getElementById('decodeFrames').innerHTML=head+'<table class="frameTable"><thead><tr><th>#</th><th>类型</th><th>起始(s)</th><th>值</th><th>状态</th></tr></thead><tbody>'+rows+'</tbody></table>';
- if(currentTab==='wave')drawWave();
+ if(currentTab==='wave')drawBoth();
 }
 async function decodePreview(){
  out('decodeOut','解析中…');
@@ -2799,7 +2809,7 @@ function openDecodeReport(){
  if(url)window.open(url,'_blank');
 }
 initDecode();
-window.addEventListener('resize',()=>{if(currentTab==='wave'){drawWave();}});
+window.addEventListener('resize',()=>{if(currentTab==='wave'){fitCanvas();drawBoth();}});
 // Draggable left/right splitter. The right pane takes the remaining width,
 // so dragging this one boundary resizes both sides together.
 (function(){
